@@ -15,7 +15,7 @@ somebody's recollection of a changelog; running the operation does not. The floo
 as Python 3.10 until that check was written.
 
 ```bash
-python3 run_tests.py        # 23 suites, 1220 checks — run this first
+python3 run_tests.py        # 24 suites, 1372 checks — run this first
 python3 run_tests.py --docs # and verify the documentation's own claims
 python3 tests/interop_jcs.py       # canonical form vs ECMAScript; needs node, skips without
 python3 tests/interop_rfc3161.py   # timestamp receipts vs OpenSSL; same, with openssl
@@ -128,8 +128,10 @@ So the gate will not fire at all until a budget is declared:
 from spine import evaluate, ledger
 con = ledger.connect("spine.db")
 evaluate.declare_plan(con, n_looks=10, declared_by="your name",
-                      spending="obrien_fleming",
-                      note="weekly through the first quarter")
+                      max_regimes=24,        # K_R: completed regimes at the final look
+                      delta_min=0.005,       # smallest Brier gain worth having (futility)
+                      benchmark="market",    # P2: the price at each forecast's cutoff
+                      note="one look per two completed regimes after the twelfth")
 ```
 
 The plan is **immutable and undeletable**. Raising the budget after a disappointing look is exactly
@@ -138,13 +140,20 @@ the failure it exists to prevent, so the schema refuses it rather than trusting 
 Looks are free until you record one. `run_cycle.py` runs a dry run by default and prints
 `[DRY RUN — not recorded]`; `--record-look` spends one, permanently.
 
-What the budget costs is visible immediately. On a record where a plain 95% bound fires at
-`[+0.118, +0.259]`, the first of ten O'Brien-Fleming looks demands **z = 6.09** and does not fire.
-The thresholds relax across the schedule — 6.09, 4.23, 3.40, 2.95, 2.68, 2.52, 2.42, 2.35, 2.31,
-2.28 — so an early stop is rare and meaningful, and almost all power is preserved for the end.
+What the budget costs is visible immediately. Information is counted in **completed regimes**, not
+looks or weeks: with `max_regimes=36` and looks at 12, 24 and 36 completed regimes, the
+O'Brien-Fleming boundaries are **z = 3.710, 2.511, 1.993** — computed exactly, with the
+correlation between looks included (`spine/sequential.py`). The look fires when the one-sided
+t p-value on `k − 1` regimes is below the boundary's nominal level. A record that a plain 95% bound
+would pass at the first look usually does not pass this one, and almost all power is kept for the
+end.
 
-Three things block the gate by name rather than caveating it: no declared plan, fewer than twelve
-regimes, and stale scores left by an unprocessed resolution revision.
+The gate blocks by name rather than caveating: no declared plan, fewer than twelve completed
+regimes, stale scores left by an unprocessed resolution revision, an exclusion rate above 10%
+(missing benchmark prices count), no new completed regime since the last look, or an exhausted
+schedule. Every readout also reports the CORP decomposition, calibration intercept and slope, and
+an anytime-valid harm monitor that flags a forecaster worse than the market at any time (protocol
+§3.4, §3.7).
 
 ## Health leases and halting
 

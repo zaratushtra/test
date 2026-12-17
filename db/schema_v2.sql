@@ -33,7 +33,7 @@ PRAGMA busy_timeout = 5000;
 -- which is how a query silently returns nothing and the absence gets read as
 -- evidence. Bump this whenever this file changes in a way that is not purely
 -- additive; ledger.SCHEMA_VERSION must match.
-PRAGMA user_version = 11;
+PRAGMA user_version = 12;
 
 -- ============================================================================
 -- CANONICAL TIMESTAMPS
@@ -359,8 +359,15 @@ CREATE TABLE forecasts (
     -- Uncertainty about the estimate, stated separately and never conflated.
     p_lo_bp                INTEGER NOT NULL CHECK (p_lo_bp > 0 AND p_lo_bp < 10000),
     p_hi_bp                INTEGER NOT NULL CHECK (p_hi_bp > 0 AND p_hi_bp < 10000),
-    uncertainty_method     TEXT NOT NULL,
+    -- Closed vocabulary (protocol v3 R-PROB-4): each method states what its
+    -- interval covers and at what nominal level (spine/models.UNCERTAINTY_METHODS).
+    -- A free-text method is an interval with no stated meaning.
+    uncertainty_method     TEXT NOT NULL CHECK (uncertainty_method IN
+                             ('beta_posterior_80','gamma_hazard_80',
+                              'market_residual_80','shifted_plus_model_risk')),
     -- Horizon class sets a MINIMUM interval width, never a cap on the estimate.
+    -- It must equal the registered floor for the proposition's horizon class
+    -- (trigger forecasts_width_floor), so the forecaster cannot choose it.
     min_width_bp           INTEGER NOT NULL CHECK (min_width_bp >= 0),
 
     p_base_bp              INTEGER NOT NULL CHECK (p_base_bp > 0 AND p_base_bp < 10000),
@@ -414,6 +421,70 @@ BEGIN
     WHERE (SELECT frozen_at FROM reference_class_versions
            WHERE id = NEW.reference_class_version_id) >= NEW.created_at;
 END;
+
+-- Width floors are a property of the horizon class, not of the forecaster
+-- (protocol v3 R-PROB-3). Versioned rather than updated: a new floor is a new
+-- row, the newest version governs new forecasts, and each forecast keeps the
+-- floor it was registered under in its own min_width_bp. The seeded values are
+-- provisional placeholders for the operator to replace before the first plan.
+CREATE TABLE horizon_width_floors (
+    horizon_class      TEXT NOT NULL CHECK (horizon_class IN ('T1','T2','T3')),
+    version            INTEGER NOT NULL CHECK (version >= 1),
+    min_width_bp       INTEGER NOT NULL CHECK (min_width_bp >= 0 AND min_width_bp < 10000),
+    declared_by        TEXT NOT NULL,
+    note               TEXT,
+    PRIMARY KEY (horizon_class, version)
+) STRICT;
+
+CREATE TRIGGER horizon_width_floors_immutable BEFORE UPDATE ON horizon_width_floors
+BEGIN SELECT RAISE(ABORT, 'a width floor is not edited; register a new version'); END;
+
+CREATE TRIGGER horizon_width_floors_no_delete BEFORE DELETE ON horizon_width_floors
+BEGIN SELECT RAISE(ABORT, 'a width floor is never deleted; forecasts were registered under it'); END;
+
+INSERT INTO horizon_width_floors (horizon_class, version, min_width_bp, declared_by, note) VALUES
+    ('T1', 1, 200, 'protocol-v3-provisional', 'placeholder; replace before the first plan'),
+    ('T2', 1, 400, 'protocol-v3-provisional', 'placeholder; replace before the first plan'),
+    ('T3', 1, 800, 'protocol-v3-provisional', 'placeholder; replace before the first plan');
+
+CREATE TRIGGER forecasts_width_floor BEFORE INSERT ON forecasts
+FOR EACH ROW
+BEGIN
+    SELECT RAISE(ABORT, 'min_width_bp must equal the registered floor for the proposition''s horizon class')
+    WHERE NEW.min_width_bp IS NOT (
+        SELECT f.min_width_bp FROM horizon_width_floors f
+        JOIN propositions p ON p.horizon_class = f.horizon_class
+        WHERE p.id = NEW.proposition_id
+        ORDER BY f.version DESC LIMIT 1);
+END;
+
+-- The market price an independent forecast is scored against (protocol v3
+-- R-EVAL-5). Kept off the forecast row on purpose: an independent forecast is
+-- defined as made without seeing the price, so the price cannot be one of its
+-- committed inputs. It is recorded beside it, observed no later than the
+-- forecast itself, so the benchmark is the price at the same information
+-- cutoff and never a later, better-informed one.
+CREATE TABLE forecast_benchmarks (
+    forecast_id        INTEGER PRIMARY KEY REFERENCES forecasts(id),
+    p_market_bp        INTEGER NOT NULL CHECK (p_market_bp > 0 AND p_market_bp < 10000),
+    observed_at        TEXT NOT NULL CHECK (observed_at GLOB
+                         '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z'),
+    source             TEXT NOT NULL,
+    recorded_at        TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER forecast_benchmarks_cutoff BEFORE INSERT ON forecast_benchmarks
+FOR EACH ROW
+BEGIN
+    SELECT RAISE(ABORT, 'a benchmark price observed after the forecast is a later, better-informed price')
+    WHERE NEW.observed_at > (SELECT created_at FROM forecasts WHERE id = NEW.forecast_id);
+END;
+
+CREATE TRIGGER forecast_benchmarks_immutable BEFORE UPDATE ON forecast_benchmarks
+BEGIN SELECT RAISE(ABORT, 'a benchmark price is a fact about a moment; it is not revised'); END;
+
+CREATE TRIGGER forecast_benchmarks_no_delete BEFORE DELETE ON forecast_benchmarks
+BEGIN SELECT RAISE(ABORT, 'a benchmark price is never deleted'); END;
 
 -- A hash chain proves internal consistency. It does NOT prove when the chain
 -- was created — a whole chain can be fabricated later with backdated stamps.
@@ -741,8 +812,19 @@ CREATE TABLE evaluation_plans (
     -- new slice, never a revision of this one.
     slice_key          TEXT NOT NULL UNIQUE,
     n_looks            INTEGER NOT NULL CHECK (n_looks >= 1),
-    alpha              REAL NOT NULL CHECK (alpha > 0.0 AND alpha < 1.0),
+    -- One-sided total budget across every look (protocol v3 section 3.5).
+    alpha              REAL NOT NULL CHECK (alpha > 0.0 AND alpha < 0.5),
     spending           TEXT NOT NULL CHECK (spending IN ('pocock','obrien_fleming')),
+    -- Planned number of completed regimes, K_R. Information fraction at a look
+    -- is completed regimes / K_R (R-EVAL-3), never the look index.
+    max_regimes        INTEGER NOT NULL CHECK (max_regimes >= 12),
+    -- What the paired difference is measured against. 'market' is the P2
+    -- primary estimand (R-EVAL-5); 'base' is the reference-class baseline,
+    -- allowed only for exploratory plans.
+    benchmark          TEXT NOT NULL CHECK (benchmark IN ('market','base')),
+    -- Smallest effect worth having, for non-binding futility (R-EVAL-10).
+    delta_min          REAL,
+    protocol_version   TEXT NOT NULL,
     declared_at        TEXT NOT NULL CHECK (declared_at GLOB
                          '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z'),
     declared_by        TEXT NOT NULL,
@@ -765,8 +847,16 @@ CREATE TABLE evaluation_looks (
     n_regimes          INTEGER NOT NULL CHECK (n_regimes >= 0),
     point              REAL NOT NULL,
     std_error          REAL NOT NULL CHECK (std_error >= 0.0),
+    -- The efficacy boundary on the z scale, as applied. Later looks' boundaries
+    -- are computed from these recorded values, so they never move.
     z_threshold        REAL NOT NULL,
+    information_fraction REAL NOT NULL CHECK (information_fraction > 0.0
+                                              AND information_fraction <= 1.0),
+    t_statistic        REAL NOT NULL,
+    df                 INTEGER NOT NULL CHECK (df >= 1),
+    p_value            REAL NOT NULL CHECK (p_value >= 0.0 AND p_value <= 1.0),
     fired              INTEGER NOT NULL CHECK (fired IN (0,1)),
+    futile             INTEGER NOT NULL CHECK (futile IN (0,1)),
     UNIQUE (plan_id, look_index)
 ) STRICT;
 

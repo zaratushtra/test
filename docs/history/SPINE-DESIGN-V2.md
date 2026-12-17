@@ -1,5 +1,11 @@
 # SPINE v2 — Design and Roadmap
 
+> **Superseded on 17 Dec 2026 by [`SPINE-PROTOCOL-V3.md`](../../SPINE-PROTOCOL-V3.md).** Kept as
+> history: it holds the derivations and the record of how each rule was found. v3 keeps this
+> document's section numbers, so a `§` reference means the same section in both. Where they
+> disagree, v3 governs; `docs/PROTOCOL-REVIEW.md` says why (findings F1–F17). Figures in this file
+> are as of its own date.
+
 **Supersedes** `SPINE-DESIGN-FINAL.md` and `SPINE-SIGNALS.md`, which are retained as history.
 **Rewritten** 19 Sep 2026 following an external design review that invalidated three load-bearing
 parts of v1. Disposition of all 27 findings: `REVIEW-RESPONSE.md`.

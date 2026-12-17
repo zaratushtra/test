@@ -12,6 +12,7 @@ Stdlib only. Nothing here touches the network.
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import re
@@ -27,6 +28,12 @@ sys.path.insert(0, ROOT)
 PASS, FAIL = [], []
 
 
+# Nine days from whenever the test runs. A literal date here was a time bomb:
+# the cycle's zone screen drops markets past their deadline, so the fixture
+# silently stopped selecting anything once the calendar passed it.
+SOON = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=9)).strftime(
+    "%Y-%m-%dT00:00:00Z")
+
 def ok(label, cond, detail=""):
     (PASS if cond else FAIL).append(label)
     print(f"  {'PASS' if cond else 'FAIL'}  {label}"
@@ -39,7 +46,7 @@ def fixtures(d: str) -> str:
     os.makedirs(saved, exist_ok=True)
     with open(os.path.join(saved, "markets.json"), "w", encoding="utf-8") as fh:
         json.dump([{"id": f"s{i}", "question": f"Will {i} happen?",
-                    "endDate": "2026-09-28T00:00:00Z", "liquidityNum": 40000,
+                    "endDate": SOON, "liquidityNum": 40000,
                     "description": "Resolves on the named source.",
                     "clobTokenIds": json.dumps([f"st{i}", f"st{i}b"]),
                     "events": [{"id": f"e{i}", "tags": [{"label": "Policy"}]}]}

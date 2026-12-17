@@ -72,9 +72,6 @@ PARAMS: list[Param] = [
           "(z_0.975 + z_0.80)^2 * 4 = (1.96 + 0.8416)^2 * 4. v1's 24.7 used a "
           "one-sided alpha=0.05 while the gate reads a 2.5th bootstrap "
           "percentile, so every projection was ~27% optimistic."),
-    Param("two-sided 95% quantile", 1.959963985, "spine/evaluate.Z_95", DERIVED,
-          "The divisor that turns a 95% interval width back into a standard "
-          "error. Not a choice."),
     Param("syndication correlation", 1.0, "spine/evidence.SYNDICATION_CORRELATION",
           DERIVED,
           "Byte-identical artifacts are one artifact. Their errors are the same "
@@ -89,7 +86,75 @@ PARAMS: list[Param] = [
           "13.0% at 4, 4.0% at 12. Below twelve the interval is too narrow to "
           "mean anything, so the function raises rather than returning a number."),
 
+    Param("two-sided 80% quantile", 1.2815515655446004, "spine/models.Z_80", DERIVED,
+          "Phi^-1(0.90). Every registered interval method is a central 80% "
+          "interval (protocol v3 R-PROB-4), and this is its half-width in "
+          "standard-normal units. Not a choice once the level is."),
+    Param("integration grid points", 401, "spine/sequential.GRID_POINTS", DERIVED,
+          "Simpson grid for the recursive integration of group-sequential "
+          "boundaries. At 401 points the K = 3 and K = 5 Lan-DeMets O'Brien-"
+          "Fleming boundaries agree with the published values to 1e-4 "
+          "(tests/test_sequential.py). A numerical-accuracy setting, not a "
+          "statistical choice."),
+    Param("confidence-sequence bet truncation", 0.5, "spine/anytime.TRUNCATION",
+          DERIVED,
+          "The c in lambda_t = min(..., c) for the predictable plug-in "
+          "empirical-Bernstein sequence; Waudby-Smith & Ramdas (JRSS-B 2024) "
+          "recommend 1/2 or 3/4. Validity holds for any c in (0, 1); c only "
+          "trades early width for late width."),
+
     # --------------------------------------------------------------- declared
+    Param("total evidence budget B", 2.0,
+          "spine/models.independent_forecast(budget_logodds=)", DECLARED,
+          "Protocol v3 R-EVD-4: the summed, capped claim contributions are "
+          "clipped again at +/-B log-odds, so twenty capped claims cannot move "
+          "a forecast twenty caps. 2.0 log-odds is a likelihood ratio of 7.4, "
+          "roughly the largest move v2's per-claim caps allowed for two "
+          "independent verified facts.",
+          replaced_by="the B that maximises out-of-sample log score on the "
+                      "training partition, per family"),
+    Param("void/50-50 prior u", 0.02, "spine/decision.decide(void_prob=)",
+          DECLARED,
+          "Protocol v3 R-DEC-2: the probability a contract settles 50/50 or "
+          "void instead of on the outcome. 2% is a placeholder for families with "
+          "no settlement history; it lowers a confident share's value by about "
+          "u*(p - 0.5).",
+          replaced_by="the per-family rate from evaluate.settlement_divergence() "
+                      "over recorded settlements, with this as its prior"),
+    Param("market-fit penalty kappa", 10.0,
+          "spine/models.fit_market_conditioned(ridge=)", DECLARED,
+          "Penalty toward (a=0, b=1), the market. Equivalent to about ten "
+          "observations' worth of belief that the price is right.",
+          replaced_by="kappa chosen by cross-validated log score within the "
+                      "training partition (spine/splits.py)"),
+    Param("one-sided total alpha", 0.025,
+          "spine/evaluate.declare_plan(alpha=)", DECLARED,
+          "The confirmatory convention for a one-sided superiority test "
+          "(equivalent to a two-sided 5% test). Spent across every look of a "
+          "plan, and shared by P2 then P3 through the fixed sequence.",
+          replaced_by="a loss-based choice weighing a false 'it works' "
+                      "against a missed edge, made before the plan"),
+    Param("harm-monitor alpha", 0.05,
+          "spine/evaluate.evaluate(harm_alpha=)", DECLARED,
+          "Level of the anytime-valid harm monitor. It never gates a pass, so "
+          "it spends none of the confirmatory budget; 5% two-sided keeps a "
+          "false 'stop, this is losing' rare.",
+          replaced_by="the paper-trading loss a false halt costs against the "
+                      "loss of trading on through real harm"),
+    Param("futility bound level", 0.90,
+          "spine/evaluate.FUTILITY_LEVEL", DECLARED,
+          "Non-binding futility: stop recommended when the one-sided 90% upper "
+          "bound on the effect is below the plan's Delta_min. Non-binding, so "
+          "it costs no alpha, only power if obeyed.",
+          replaced_by="a level chosen from the conditional-power cost of "
+                      "continuing, per plan"),
+    Param("exclusion bound", 0.10, "spine/evaluate.MAX_EXCLUSION_RATE",
+          DECLARED,
+          "Protocol v3 R-EVAL-7: above 10% excluded, a slice is not evaluable. "
+          "Exclusion at that scale is selection, and the scored remainder no "
+          "longer estimates the effect on the eligible sample.",
+          replaced_by="a bound from the worst-case shift the excluded share "
+                      "could cause in the gate statistic"),
     Param("assumed source correlation", 0.30, "spine/evidence.ASSUMED_CORRELATION",
           DECLARED,
           "A pair with no recorded estimate is unknown, not independent. The "

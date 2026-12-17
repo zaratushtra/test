@@ -26,9 +26,12 @@ Two further disciplines the design demands and this module enforces:
 
 from __future__ import annotations
 
+import math
 import random
 import statistics
 from dataclasses import dataclass
+
+from . import stats
 
 # Phase 1 measurement: 12 regimes restored a nominal 4.0% false positive rate,
 # 4 regimes gave 13.0%, and 1 regime gave 43.5%. See docs/PHASE1-REPORT.md.
@@ -196,6 +199,12 @@ def regime_bootstrap_ci(
     """
     Bootstrap the paired score difference by resampling whole regimes.
 
+    **A sensitivity readout, never the gate** (protocol v3 R-EVAL-2). With 12
+    regime means the percentile interval is anti-conservative: one-sided
+    false-positive rate 4.53% against a nominal 2.5%
+    (phase1/gate_calibration.py). `regime_t_test` decides; this is reported
+    beside it so a disagreement between the two is visible.
+
     Refuses below `min_regimes`. This is not a warning: Phase 1 measured a 43.5%
     false positive rate at one regime, so a number returned there would be worse
     than no number at all.
@@ -237,6 +246,143 @@ def regime_bootstrap_ci(
         n_observations=len(obs),
         resamples=resamples,
     )
+
+
+@dataclass(frozen=True)
+class RegimeTest:
+    """One-sided t test of the mean paired difference across regime means."""
+    point: float
+    std_error: float
+    t: float
+    df: int
+    p_one_sided: float       # H0: mean difference <= 0
+    lower95: float           # two-sided 95% interval, for reporting
+    upper95: float
+    n_regimes: int
+    n_observations: int
+
+    def upper_bound(self, level: float) -> float:
+        """One-sided upper confidence bound at `level` (e.g. 0.90 for futility)."""
+        return self.point + stats.t_ppf(level, self.df) * self.std_error
+
+    def required_point(self, p_nominal: float) -> float:
+        """The point estimate that would just reach a one-sided p of `p_nominal`."""
+        if p_nominal <= 0.0:
+            return float("inf")
+        return stats.t_ppf(1.0 - p_nominal, self.df) * self.std_error
+
+
+def regime_means(obs: list[Observation]) -> dict[str, float]:
+    by_regime: dict[str, list[float]] = {}
+    for o in obs:
+        by_regime.setdefault(o.regime_id, []).append(o.diff())
+    return {r: statistics.fmean(v) for r, v in sorted(by_regime.items())}
+
+
+def regime_t_test(obs: list[Observation], min_regimes: int = MIN_REGIMES) -> RegimeTest:
+    """
+    The gate statistic: t on k - 1 degrees of freedom over regime means.
+
+    Why not the bootstrap. With k = 12 regime means the percentile bootstrap's
+    interval is too narrow by roughly sqrt((k-1)/k) and uses normal rather than
+    t tails; phase1/gate_calibration.py measured a 4.53% one-sided false-positive
+    rate where 2.5% was promised. The t interval on k - 1 df is exact for
+    normal regime means and conservative for skewed ones, and it is the standard
+    few-cluster recommendation (cluster-robust inference with G clusters uses
+    t(G - 1) critical values; MacKinnon, Nielsen & Webb, J. Econometrics 232,
+    2023). The bootstrap remains available as a sensitivity readout.
+    """
+    if not obs:
+        raise ScoringError("no scorable observations")
+    means = list(regime_means(obs).values())
+    k = len(means)
+    if k < min_regimes:
+        raise ScoringError(
+            f"{k} regime(s) present, {min_regimes} required. "
+            "Phase 1 measured false positive rates of 43.5% at 1 regime and "
+            "13.0% at 4; the interval would be far too narrow to mean anything. "
+            "Rotate the shared component (model version, analyst, macro period) "
+            "and re-run.")
+    point = statistics.fmean(means)
+    sd = statistics.stdev(means)
+    se = sd / math.sqrt(k)
+    df = k - 1
+    if se == 0.0:
+        t = math.inf if point > 0 else (-math.inf if point < 0 else 0.0)
+        p = 0.0 if point > 0 else (1.0 if point < 0 else 0.5)
+    else:
+        t = point / se
+        p = stats.t_sf(t, df)
+    q = stats.t_ppf(0.975, df)
+    return RegimeTest(point, se, t, df, p, point - q * se, point + q * se,
+                      k, len(obs))
+
+
+def corp_decomposition(obs: list[Observation]) -> dict:
+    """
+    CORP decomposition of the Brier score: S = MCB - DSC + UNC, exactly.
+
+    Dimitriadis, Gneiting & Jordan (PNAS 118(8), 2021). The forecasts are
+    recalibrated by isotonic regression (PAV), which is the optimal
+    monotone recalibration and needs no choice of bins. Then
+
+        MCB = S(p) - S(p_iso)      miscalibration: what recalibration would save
+        DSC = S(obar) - S(p_iso)   discrimination: what the ordering is worth
+        UNC = S(obar)              the score of always quoting the base rate
+
+    Unlike the ten-bin Murphy terms, MCB and DSC are not artefacts of the bin
+    edges, and the identity holds with no residual. Both are reported: the
+    binned terms because v2 specified them and earlier reports quote them,
+    CORP because it is the stable one.
+    """
+    if not obs:
+        raise ScoringError("no scorable observations")
+    p = [o.p for o in obs]
+    y = [float(o.outcome) for o in obs]
+    iso = stats.pav(p, y)
+    obar = statistics.fmean(y)
+    s = statistics.fmean((pi - yi) ** 2 for pi, yi in zip(p, y))
+    s_iso = statistics.fmean((pi - yi) ** 2 for pi, yi in zip(iso, y))
+    unc = obar * (1.0 - obar)
+    return {"brier": s, "mcb": s - s_iso, "dsc": unc - s_iso, "unc": unc,
+            "n": len(obs)}
+
+
+def calibration_slope(obs: list[Observation]) -> dict | None:
+    """
+    Calibration intercept and slope: logit P(y=1) = a + b * logit(p).
+
+    Perfect calibration is a = 0, b = 1. A slope below 1 means the forecasts
+    are too extreme; above 1, too timid. Prediction-market prices are typically
+    too timid at long horizons (slopes near 1.3 on Polymarket political markets;
+    Le, arXiv:2602.19520, 2026), so the same diagnostic applied to the
+    benchmark is reported as `benchmark_slope`.
+
+    Returns None when the outcomes are constant or separable, where the slope is
+    not identified. That is an answer, not a failure to compute one.
+    """
+    def fit(ps: list[float]) -> tuple[float, float, float, float] | None:
+        rows = [[1.0, math.log(min(max(q, 1e-6), 1 - 1e-6)
+                               / (1 - min(max(q, 1e-6), 1 - 1e-6)))] for q in ps]
+        ys = [o.outcome for o in obs]
+        if len(set(ys)) < 2:
+            return None
+        try:
+            f = stats.logistic_fit(rows, ys)
+        except stats.StatsError:
+            return None
+        return f.coef[0], f.coef[1], f.se[0], f.se[1]
+
+    model = fit([o.p for o in obs])
+    if model is None:
+        return None
+    bench = fit([o.p_base for o in obs])
+    out = {"intercept": model[0], "slope": model[1],
+           "intercept_se": model[2], "slope_se": model[3], "n": len(obs)}
+    if bench is not None:
+        out.update({"benchmark_intercept": bench[0], "benchmark_slope": bench[1],
+                    "benchmark_slope_se": bench[3]})
+    return out
 
 
 def estimate_r_between(obs: list[Observation]) -> float:

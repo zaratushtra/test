@@ -37,6 +37,9 @@ EXEMPT_NAMES = {
     # registry exists to prevent -- and it went stale on the first schema bump
     # after being added, which is how that was noticed.
     "SCHEMA_VERSION",
+    # Checked against the protocol document by tests/test_docs.py, for the
+    # same reason: one value, one place it is compared.
+    "PROTOCOL_VERSION", "BENCHMARKS", "UNCERTAINTY_METHODS",
     "COMMITTED_FIELDS", "GENESIS_HASH", "SCHEMA_PATH", "PAPER", "LIVE",
     "TRADEABLE", "BINARY_PAYOUTS", "SCORABLE", "SCORABLE_OUTCOMES",
     "EXCLUSIONS", "STOPWORDS", "SPENDING", "ALL_SLICES", "GAMMA_BASE",

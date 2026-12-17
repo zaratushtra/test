@@ -76,11 +76,17 @@ FC_COLS = """(forecast_hash,prev_hash,proposition_id,p_est_bp,p_lo_bp,p_hi_bp,
               regime_id,created_at,source)"""
 
 
-def insert_forecast(con, h, prev, est, lo, hi, min_w=0, created="2026-06-02T00:00:00.000Z"):
+# The seeded proposition is horizon class T1, whose provisional registered
+# floor is 200bp. Probes pass that floor unless the floor itself is under test.
+T1_FLOOR = 200
+
+
+def insert_forecast(con, h, prev, est, lo, hi, min_w=T1_FLOOR,
+                    created="2026-06-02T00:00:00.000Z", method="beta_posterior_80"):
     con.execute(
-        f"INSERT INTO forecasts {FC_COLS} VALUES(?,?,1,?,?,?,'bootstrap',?,1000,"
+        f"INSERT INTO forecasts {FC_COLS} VALUES(?,?,1,?,?,?,?,?,1000,"
         f"'independent',1,'m1','mv1','r1',?,'human')",
-        (h, prev, est, lo, hi, min_w, created),
+        (h, prev, est, lo, hi, method, min_w, created),
     )
     con.commit()
 
@@ -116,7 +122,7 @@ def main() -> int:
     check("base probability out of range (15000)",
           lambda: con.execute(
               f"INSERT INTO forecasts {FC_COLS} VALUES('f1',?,1,5000,4000,6000,"
-              f"'m',0,15000,'independent',1,'m1','mv1','r1','2026-06-02T00:00:00.000Z','human')",
+              f"'beta_posterior_80',200,15000,'independent',1,'m1','mv1','r1','2026-06-02T00:00:00.000Z','human')",
               (GENESIS,)), "reject")
 
     con = fresh(); seed(con)
@@ -194,11 +200,65 @@ def main() -> int:
 
     con = fresh(); seed(con)
     check("interval narrower than horizon-class minimum width",
-          lambda: insert_forecast(con, "f1", GENESIS, 5000, 4990, 5010, min_w=1000), "reject")
+          lambda: insert_forecast(con, "f1", GENESIS, 5000, 4990, 5010), "reject")
 
     con = fresh(); seed(con)
     check("interval meeting the minimum width",
-          lambda: insert_forecast(con, "f1", GENESIS, 5000, 4000, 6000, min_w=1000), "accept")
+          lambda: insert_forecast(con, "f1", GENESIS, 5000, 4000, 6000), "accept")
+
+    # Protocol v3 R-PROB-3: the floor belongs to the horizon class, not the caller.
+    con = fresh(); seed(con)
+    check("a caller-chosen floor of zero is refused (F5: test_e2e used 0)",
+          lambda: insert_forecast(con, "f1", GENESIS, 5000, 4990, 5010, min_w=0),
+          "reject")
+    con = fresh(); seed(con)
+    check("a caller-chosen floor ABOVE the registered one is refused too",
+          lambda: insert_forecast(con, "f1", GENESIS, 5000, 4000, 6000, min_w=1000),
+          "reject")
+    con = fresh(); seed(con)
+    check("a registered floor cannot be edited",
+          lambda: con.execute("UPDATE horizon_width_floors SET min_width_bp=0"),
+          "reject")
+    con = fresh(); seed(con)
+    check("...or deleted",
+          lambda: con.execute("DELETE FROM horizon_width_floors"), "reject")
+    con = fresh(); seed(con)
+    con.execute("INSERT INTO horizon_width_floors VALUES('T1',2,900,'op',NULL)")
+    check("a new floor version governs the next forecast",
+          lambda: insert_forecast(con, "f1", GENESIS, 5000, 4000, 6000, min_w=900),
+          "accept")
+
+    # Protocol v3 R-PROB-4: an interval must say what it covers.
+    con = fresh(); seed(con)
+    check("a free-text uncertainty method is refused",
+          lambda: insert_forecast(con, "f1", GENESIS, 5000, 4000, 6000,
+                                  method="bootstrap"), "reject")
+    con = fresh(); seed(con)
+    check("each registered method is accepted",
+          lambda: [insert_forecast(con, h, p, 5000, 4000, 6000, method=m)
+                   for h, p, m in (("a", GENESIS, "beta_posterior_80"),
+                                   ("b", "a", "gamma_hazard_80"),
+                                   ("c", "b", "market_residual_80"),
+                                   ("d", "c", "shifted_plus_model_risk"))],
+          "accept")
+
+    # Protocol v3 R-EVAL-5: the benchmark is the price at the forecast's cutoff.
+    con = fresh(); seed(con)
+    insert_forecast(con, "f1", GENESIS, 5000, 4000, 6000)
+    fid = con.execute("SELECT id FROM forecasts").fetchone()[0]
+    check("a benchmark price observed after the forecast is refused",
+          lambda: con.execute(
+              "INSERT INTO forecast_benchmarks VALUES(?,5100,"
+              "'2026-06-02T00:00:01.000Z','book','2026-06-02T00:00:02.000Z')",
+              (fid,)), "reject")
+    check("a benchmark price observed at or before it is accepted",
+          lambda: con.execute(
+              "INSERT INTO forecast_benchmarks VALUES(?,5100,"
+              "'2026-06-01T23:59:00.000Z','book','2026-06-02T00:00:02.000Z')",
+              (fid,)), "accept")
+    check("...and is never revised",
+          lambda: con.execute("UPDATE forecast_benchmarks SET p_market_bp=4000"),
+          "reject")
 
     # ------------------------------------------------------------ influence budget
     print("\n[4] Influence budget binds the FINAL contribution, not the raw llr\n")
@@ -293,9 +353,9 @@ def main() -> int:
 
     def forecast_at(created):
         con.execute(
-            f"INSERT INTO forecasts {FC_COLS} VALUES(?,?,1,?,?,?,'bootstrap',?,1000,"
-            "'independent',1,'m1','v1','r1',?,'model')",
-            ("h_" + created, GENESIS, 5000, 4000, 6000, 0, created))
+            f"INSERT INTO forecasts {FC_COLS} VALUES(?,?,1,?,?,?,'beta_posterior_80',?,"
+            "1000,'independent',1,'m1','v1','r1',?,'model')",
+            ("h_" + created, GENESIS, 5000, 4000, 6000, T1_FLOOR, created))
         con.commit()
 
     # '.' (0x2E) sorts before 'Z' (0x5A), so a whole-second stamp compares

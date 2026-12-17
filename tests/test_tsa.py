@@ -306,8 +306,8 @@ def main() -> int:
     def register(p_bp):
         return ledger.register_forecast(
             con, proposition_id=1, p_est_bp=p_bp, p_lo_bp=p_bp - 500,
-            p_hi_bp=p_bp + 500, uncertainty_method="declared",
-            min_width_bp=400, p_base_bp=5000, forecast_kind="independent",
+            p_hi_bp=p_bp + 500, uncertainty_method="shifted_plus_model_risk",
+            p_base_bp=5000, forecast_kind="independent",
             reference_class_version_id=1, model_version="v1",
             regime_id="r1", created_at="2026-06-02T00:00:00.000Z",
             source="human",

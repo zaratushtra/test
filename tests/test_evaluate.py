@@ -57,8 +57,14 @@ def at(**kw):
         "+00:00", "Z")
 
 
-def build(con, n_regimes=12, per=10, seed=5):
-    """A record: contracts, propositions, forecasts, resolutions."""
+def build(con, n_regimes=12, per=10, seed=5, market=None, model_noise=0.0):
+    """
+    A record: contracts, propositions, forecasts, resolutions.
+
+    `market`, if given, is a function (rng, truth) -> market probability, and a
+    benchmark price observed at the forecast's own creation time is recorded
+    for every forecast. None records no price, as for a research-only family.
+    """
     import random
     from spine import ledger as L
     rng = random.Random(seed)
@@ -94,8 +100,15 @@ def build(con, n_regimes=12, per=10, seed=5):
                 "committee_adoption", "T1",
                 now=timeutil.iso(created))
             base = models.baseline_forecast(RC, time_remaining=1.0)
-            shift = models.logit(truth) - models.logit(base.p_est_bp / 10000)
-            fc = models.independent_forecast(base, [shift * 0.9])
+            shift = (models.logit(truth) - models.logit(base.p_est_bp / 10000)
+                     + (rng.gauss(0, model_noise) if model_noise else 0.0))
+            # The fixture wants a skilled forecaster, so it lifts the evidence
+            # budget B out of the way; B's own behaviour is pinned in
+            # tests/test_phase2b.py.
+            fc = models.widen_to_floor(
+                models.independent_forecast(base, [shift * 0.9],
+                                            budget_logodds=10.0),
+                L.width_floor(con, pid))
             mh = L.put_manifest(
                 con, "forecast_inputs",
                 {"q": f"{g}_{i}",
@@ -104,13 +117,18 @@ def build(con, n_regimes=12, per=10, seed=5):
             fh = L.register_forecast(
                 con, proposition_id=pid, contract_id=cid, p_est_bp=fc.p_est_bp,
                 p_lo_bp=fc.p_lo_bp, p_hi_bp=fc.p_hi_bp,
-                uncertainty_method=fc.uncertainty_method, min_width_bp=0,
+                uncertainty_method=fc.uncertainty_method,
                 p_base_bp=base.p_est_bp, forecast_kind="independent",
                 reference_class_version_id=rcid, inputs_manifest_hash=mh,
                 model_version="ev-1", regime_id=f"regime{g}",
                 created_at=timeutil.iso(created),
                 label_available_at=timeutil.iso(created + timedelta(days=10)),
                 source="model")
+            if market is not None:
+                q = min(0.99, max(0.01, market(rng, truth)))
+                evaluate.record_benchmark(con, fh, round(q * 10000),
+                                          observed_at=timeutil.iso(created),
+                                          source="fixture book mid")
             made.append((pid, fh, 1 if rng.random() < truth else 0))
     return cid, made
 
@@ -244,21 +262,51 @@ def main() -> int:
     ok("...and it does not claim the gate fired", not unplanned.gate_fires)
 
     ok("a plan with no named declarer is refused",
-       raises(lambda: evaluate.declare_plan(con3, n_looks=5, declared_by=" "),
-              EvaluationError))
+       raises(lambda: evaluate.declare_plan(con3, n_looks=5, declared_by=" ",
+                                            max_regimes=12), EvaluationError))
     ok("a plan with zero looks is refused",
-       raises(lambda: evaluate.declare_plan(con3, n_looks=0, declared_by="a"),
-              EvaluationError))
+       raises(lambda: evaluate.declare_plan(con3, n_looks=0, declared_by="a",
+                                            max_regimes=12), EvaluationError))
     ok("an unknown spending function is refused",
        raises(lambda: evaluate.declare_plan(con3, n_looks=5, declared_by="a",
-                                            spending="whatever"), Exception))
+                                            max_regimes=12, spending="whatever"),
+              EvaluationError))
+    ok("a plan aiming at fewer than twelve completed regimes is refused (K_R)",
+       raises(lambda: evaluate.declare_plan(con3, n_looks=5, declared_by="a",
+                                            max_regimes=8), EvaluationError))
+    ok("a two-sided-sized alpha of 0.5 or more is refused",
+       raises(lambda: evaluate.declare_plan(con3, n_looks=5, declared_by="a",
+                                            max_regimes=12, alpha=0.5),
+              EvaluationError))
+    ok("a market plan without delta_min is refused (no futility rule)",
+       raises(lambda: evaluate.declare_plan(con3, n_looks=5, declared_by="a",
+                                            max_regimes=12), EvaluationError))
+    ok("a non-positive delta_min is refused",
+       raises(lambda: evaluate.declare_plan(con3, n_looks=5, declared_by="a",
+                                            max_regimes=12, delta_min=0.0),
+              EvaluationError))
+    ok("an unknown benchmark is refused",
+       raises(lambda: evaluate.declare_plan(con3, n_looks=5, declared_by="a",
+                                            max_regimes=12, benchmark="vibes"),
+              EvaluationError))
+    ok("the default one-sided budget is 0.025 (protocol v3 §3.5)",
+       __import__("inspect").signature(evaluate.declare_plan)
+       .parameters["alpha"].default == 0.025)
+    ok("the default benchmark is the market price (R-EVAL-5)",
+       __import__("inspect").signature(evaluate.declare_plan)
+       .parameters["benchmark"].default == "market")
 
+    # This fixture has no market prices, so it is planned against the base rate.
     plan_id = evaluate.declare_plan(
-        con3, n_looks=10, declared_by="analyst-1",
-        note="weekly through the first quarter", declared_at=at(days=39))
-    ok("a plan declares", plan_id > 0)
+        con3, n_looks=10, declared_by="analyst-1", max_regimes=36,
+        benchmark="base", note="exploratory, against the base rate",
+        declared_at=at(days=39))
+    ok("a plan declares, recording the protocol version that governs it",
+       plan_id > 0 and evaluate.plan_for(con3)["protocol_version"]
+       == evaluate.PROTOCOL_VERSION)
     ok("declaring a second plan for the same slice is refused",
-       raises(lambda: evaluate.declare_plan(con3, n_looks=50, declared_by="a"),
+       raises(lambda: evaluate.declare_plan(con3, n_looks=50, declared_by="a",
+                                            max_regimes=12, delta_min=0.005),
               EvaluationError))
     ok("a plan is immutable — raising the budget after a bad look is the failure "
        "the budget exists to prevent",
@@ -271,21 +319,36 @@ def main() -> int:
 
     ev = evaluate.evaluate(con3, resamples=800)
     ok("with a plan the gate evaluates", ev.blocked_by is None, ev.blocked_by)
-    ok("the threshold comes from the schedule, not from 1.96",
-       ev.z_threshold > 1.96, ev.z_threshold)
+    ok("information is completed regimes over K_R, not the look index (R-EVAL-3)",
+       abs(ev.information_fraction - 12 / 36) < 1e-12, ev.information_fraction)
+    ok("the boundary is the exact Lan-DeMets value at t = 1/3 (3.71), not 1.96",
+       abs(ev.z_threshold - 3.7103) < 2e-3, ev.z_threshold)
+    ok("the gate statistic is t on k - 1 = 11 df over regime means (R-EVAL-2)",
+       ev.df == 11 and ev.t_statistic is not None, (ev.df, ev.t_statistic))
+    ok("...and fires exactly when its p-value reaches the nominal 1 - Phi(b)",
+       ev.gate_fires == (ev.p_value <= ev.p_nominal))
+    ok("the bootstrap is reported beside it as a sensitivity readout",
+       ev.bootstrap_lower is not None and ev.bootstrap_upper is not None)
+    ok("CORP terms add up exactly: S = MCB - DSC + UNC",
+       abs(ev.corp["mcb"] - ev.corp["dsc"] + ev.corp["unc"] - ev.corp["brier"])
+       < 1e-12, ev.corp)
+    ok("calibration intercept and slope are reported with standard errors",
+       ev.calibration is not None and ev.calibration["slope_se"] > 0)
+    ok("the anytime-valid harm monitor is reported on every readout",
+       ev.harm_lower is not None and ev.harm_lower <= ev.harm_upper)
     ok("an unrecorded look is marked as a dry run", not ev.recorded)
     ok("...and spends nothing",
        evaluate.looks_taken(con3, plan_id) == 0)
-    ok("the first O'Brien-Fleming look is severe, as it should be",
-       ev.look_index == 1 and ev.z_threshold > 3.0, ev.z_threshold)
     print("        " + ev.summary().replace("\n", "\n        "))
 
     ev_rec = evaluate.evaluate(con3, resamples=800, record_look=True,
                                looked_at=at(days=40))
     ok("a recorded look is written down", evaluate.looks_taken(con3, plan_id) == 1)
     ok("...and says so", ev_rec.recorded)
-    ok("the next look is index 2",
-       evaluate.evaluate(con3, resamples=800).look_index == 2)
+    again = evaluate.evaluate(con3, resamples=800)
+    ok("a second look with no newly completed regime is refused, not spent",
+       again.blocked_by is not None and "no information" in again.blocked_by,
+       again.blocked_by)
     ok("a look is append-only",
        raises(lambda: con3.execute(
            "UPDATE evaluation_looks SET fired=1 WHERE plan_id=?", (plan_id,)),
@@ -294,35 +357,53 @@ def main() -> int:
        raises(lambda: con3.execute("DELETE FROM evaluation_looks WHERE plan_id=?",
                                    (plan_id,)), sqlite3.IntegrityError))
     hist = evaluate.look_history(con3, plan_id)
-    ok("the look history records what was seen and what threshold applied",
-       len(hist) == 1 and hist[0]["z_threshold"] == ev_rec.z_threshold)
+    ok("the look history records the boundary, information, t and p applied",
+       len(hist) == 1 and hist[0]["z_threshold"] == ev_rec.z_threshold
+       and hist[0]["information_fraction"] == ev_rec.information_fraction
+       and hist[0]["df"] == 11 and hist[0]["p_value"] == ev_rec.p_value)
 
-    print("\n[4a] Spending the whole budget, and what it costs\n")
-    for _ in range(9):
-        evaluate.evaluate(con3, resamples=200, record_look=True, looked_at=at(days=41))
-    ok("ten looks exhaust a ten-look plan",
-       evaluate.looks_taken(con3, plan_id) == 10)
-    spent = evaluate.evaluate(con3, resamples=200)
-    ok("the eleventh is refused: the schedule is exhausted",
+    print("\n[4a] A record that grows: information, boundaries, exhaustion\n")
+    # 36 regimes, one a day; labels land ten days after creation. Scoring at
+    # day 22, 34 and 46 completes 12, 24 and 36 regimes.
+    con7 = ledger.connect(":memory:", create=True)
+    _, made7 = build(con7, n_regimes=36, per=3, seed=11)
+    for pid, _, outcome in made7:
+        evaluate.record_resolution(
+            con7, pid, "resolved_yes" if outcome else "resolved_no", "m",
+            recorded_at=at(days=9))
+    plan7 = evaluate.declare_plan(con7, n_looks=3, declared_by="a",
+                                  max_regimes=36, benchmark="base")
+    looks7 = []
+    for day in (22, 34, 46):
+        evaluate.score_all(con7, as_of=at(days=day))
+        looks7.append(evaluate.evaluate(con7, as_of=at(days=day), resamples=200,
+                                        record_look=True, looked_at=at(days=day)))
+    ok("the three looks saw 12, 24 and 36 completed regimes",
+       [e.completed_regimes for e in looks7] == [12, 24, 36],
+       [(e.completed_regimes, e.blocked_by) for e in looks7])
+    ok("...at information 1/3, 2/3 and 1",
+       [round(e.information_fraction, 6) for e in looks7]
+       == [round(1 / 3, 6), round(2 / 3, 6), 1.0])
+    zs = [e.z_threshold for e in looks7]
+    ok("the boundaries are the published K = 3 values (3.710, 2.511, 1.993)",
+       all(abs(z - r) < 2e-3 for z, r in zip(zs, (3.7103, 2.5114, 1.9930))), zs)
+    ok("O'Brien-Fleming boundaries relax toward the final look", zs[0] > zs[-1])
+    ok("...and the last is correlation-aware: below the 2.24 a single 2.5% "
+       "test at the final look alone would need after two earlier looks",
+       zs[-1] < 2.0, zs[-1])
+    spent = evaluate.evaluate(con7, as_of=at(days=46), resamples=200)
+    ok("a fourth look is refused: the schedule is exhausted",
        "exhausted" in (spent.blocked_by or ""), spent.blocked_by)
     ok("the budget is enforced by the schema too, not only in code",
-       raises(lambda: con3.execute(
+       raises(lambda: con7.execute(
            "INSERT INTO evaluation_looks(plan_id, look_index, looked_at, "
-           "n_observations, n_regimes, point, std_error, z_threshold, fired) "
-           "VALUES(?,11,?,1,1,0.0,0.0,1.0,1)", (plan_id, at(days=42))),
-           sqlite3.IntegrityError))
-    zs = [h["z_threshold"] for h in evaluate.look_history(con3, plan_id)]
-    ok("O'Brien-Fleming thresholds relax toward the final look",
-       zs[0] > zs[-1], (zs[0], zs[-1]))
-    ok("...and the last is still stricter than a nominal one-sided 1.645",
-       zs[-1] > 1.645, zs[-1])
-    print(f"        z thresholds: {' '.join(f'{z:.2f}' for z in zs)}")
+           "n_observations, n_regimes, point, std_error, z_threshold, "
+           "information_fraction, t_statistic, df, p_value, fired, futile) "
+           "VALUES(?,4,?,1,1,0.0,0.0,1.0,1.0,0.0,11,0.5,1,0)",
+           (plan7, at(days=47))), sqlite3.IntegrityError))
+    print(f"        z boundaries: {' '.join(f'{z:.3f}' for z in zs)}")
 
     print("\n[4a-ii] The budget alpha is not the interval alpha\n")
-    # These are different quantities. Sharing a parameter would narrow the
-    # interval used to estimate the sampling spread, understate the standard
-    # error, and make the gate easier to fire -- silently, and only for someone
-    # who customised alpha.
     con5 = ledger.connect(":memory:", create=True)
     _, made5 = build(con5, n_regimes=12, per=10, seed=5)
     for pid, _, outcome in made5:
@@ -330,7 +411,8 @@ def main() -> int:
             con5, pid, "resolved_yes" if outcome else "resolved_no", "m",
             recorded_at=at(days=40))
     evaluate.score_all(con5, as_of=at(days=40))
-    evaluate.declare_plan(con5, n_looks=10, declared_by="a", alpha=0.20)
+    evaluate.declare_plan(con5, n_looks=10, declared_by="a", alpha=0.20,
+                          max_regimes=12, benchmark="base")
 
     con6 = ledger.connect(":memory:", create=True)
     _, made6 = build(con6, n_regimes=12, per=10, seed=5)
@@ -339,23 +421,22 @@ def main() -> int:
             con6, pid, "resolved_yes" if outcome else "resolved_no", "m",
             recorded_at=at(days=40))
     evaluate.score_all(con6, as_of=at(days=40))
-    evaluate.declare_plan(con6, n_looks=10, declared_by="a", alpha=0.05)
+    evaluate.declare_plan(con6, n_looks=10, declared_by="a", alpha=0.025,
+                          max_regimes=12, benchmark="base")
 
     wide = evaluate.evaluate(con5, resamples=3000)
     narrow = evaluate.evaluate(con6, resamples=3000)
     ok("the reported interval is 95% regardless of the plan's alpha",
        abs((wide.ci_upper - wide.ci_lower) -
-           (narrow.ci_upper - narrow.ci_lower)) < 0.02,
+           (narrow.ci_upper - narrow.ci_lower)) < 1e-12,
        (wide.ci_upper - wide.ci_lower, narrow.ci_upper - narrow.ci_lower))
-    ok("a looser budget gives a LOWER z threshold, as it should",
+    ok("a looser budget gives a LOWER boundary, as it should",
        wide.z_threshold < narrow.z_threshold,
        (wide.z_threshold, narrow.z_threshold))
     ok("...which is the only thing the plan's alpha should change",
-       abs(wide.ci_point - narrow.ci_point) < 0.02)
+       wide.ci_point == narrow.ci_point and wide.p_value == narrow.p_value)
     print(f"        alpha 0.20 -> z {wide.z_threshold:.2f}, "
-          f"alpha 0.05 -> z {narrow.z_threshold:.2f}; "
-          f"interval widths {wide.ci_upper - wide.ci_lower:.4f} vs "
-          f"{narrow.ci_upper - narrow.ci_lower:.4f}")
+          f"alpha 0.025 -> z {narrow.z_threshold:.2f}")
 
     print("\n[4b-i] Below twelve regimes, still refused\n")
     con4 = ledger.connect(":memory:", create=True)
@@ -365,7 +446,8 @@ def main() -> int:
             con4, pid, "resolved_yes" if outcome else "resolved_no", "m",
             resolved_at=at(days=40), recorded_at=at(days=40))
     evaluate.score_all(con4, as_of=at(days=40))
-    evaluate.declare_plan(con4, n_looks=10, declared_by="analyst-1")
+    evaluate.declare_plan(con4, n_looks=10, declared_by="analyst-1",
+                          max_regimes=12, benchmark="base")
     ev4 = evaluate.evaluate(con4, resamples=800)
     ok("four regimes reports descriptive statistics", ev4.brier is not None)
     ok("...and says the gate is NOT EVALUABLE rather than giving an interval",
@@ -382,6 +464,93 @@ def main() -> int:
     ok("slices show what would be averaged over", len(sl) == 1 and sl[0]["n"] == 120,
        sl)
 
+    print("\n[4c] P2 is measured against the market price at the same cutoff\n")
+    # The market is noisy around the truth; the model tracks the truth more
+    # closely. A model that beats the market here has an edge by construction.
+    con8 = ledger.connect(":memory:", create=True)
+    _, made8 = build(con8, n_regimes=12, per=30, seed=21,
+                     market=lambda r, t: models.expit(models.logit(t)
+                                                      + r.gauss(0, 2.0)))
+    for pid, _, outcome in made8:
+        evaluate.record_resolution(
+            con8, pid, "resolved_yes" if outcome else "resolved_no", "m",
+            recorded_at=at(days=40))
+    evaluate.score_all(con8, as_of=at(days=40))
+    evaluate.declare_plan(con8, n_looks=1, declared_by="a", max_regimes=12, delta_min=0.005)
+    ev8 = evaluate.evaluate(con8, resamples=500)
+    ok("a market plan scores against the recorded price, not the base rate",
+       ev8.benchmark == "market" and ev8.blocked_by is None, ev8.blocked_by)
+    obs_m = evaluate.observations(con8, benchmark="market")
+    obs_b = evaluate.observations(con8, benchmark="base")
+    ok("...so the paired differences differ from the base-rate ones",
+       len(obs_m) == len(obs_b) and
+       any(abs(a.p_base - b.p_base) > 1e-9 for a, b in zip(obs_m, obs_b)))
+    ok("a model with a real edge over a noisy market passes the single final look",
+       ev8.gate_fires, ev8.summary())
+    ok("a benchmark price observed after the forecast is refused",
+       raises(lambda: evaluate.record_benchmark(
+           con8, made8[0][1], 5000, observed_at=at(days=30), source="late"),
+           sqlite3.IntegrityError))
+    from spine import ledger as L8
+    mc_hash = L8.register_forecast(
+        con8, proposition_id=made8[0][0], contract_id=1, p_est_bp=5200,
+        p_lo_bp=4800, p_hi_bp=5600, uncertainty_method="market_residual_80",
+        p_base_bp=5000, p_market_bp=5100, forecast_kind="market_conditioned",
+        reference_class_version_id=1,
+        inputs_manifest_hash=L8.put_manifest(
+            con8, "forecast_inputs",
+            {"q": "mc", "params": params.commit(con8, at(days=41))}, at(days=41)),
+        model_version="mc-1", regime_id="regime0", created_at=at(days=41),
+        source="model")
+    ok("a market-conditioned forecast already carries its price; a second "
+       "benchmark price is refused",
+       raises(lambda: evaluate.record_benchmark(con8, mc_hash, 5000,
+                                                observed_at=at(days=41),
+                                                source="x"), EvaluationError))
+    print("        " + ev8.summary().replace("\n", "\n        "))
+
+    print("\n[4d] An exclusion rate above 10% makes a slice not evaluable\n")
+    # Half the forecasts have no market price recorded. Scoring only the half
+    # that do would be a comparison on a selected sample.
+    con9 = ledger.connect(":memory:", create=True)
+    _, made9 = build(con9, n_regimes=12, per=6, seed=23)
+    for i, (pid, fh, outcome) in enumerate(made9):
+        if i % 2 == 0:
+            evaluate.record_benchmark(con9, fh, 5000, observed_at=at(days=-1),
+                                      source="fixture")
+        evaluate.record_resolution(
+            con9, pid, "resolved_yes" if outcome else "resolved_no", "m",
+            recorded_at=at(days=40))
+    evaluate.score_all(con9, as_of=at(days=40))
+    evaluate.declare_plan(con9, n_looks=1, declared_by="a", max_regimes=12, delta_min=0.005)
+    ev9 = evaluate.evaluate(con9, resamples=200)
+    ok("missing benchmark prices count as exclusions",
+       abs(ev9.exclusion_rate - 0.5) < 1e-9, ev9.exclusion_rate)
+    ok("...and at 50% the slice is NOT EVALUABLE (R-EVAL-7)",
+       ev9.blocked_by is not None and "exclusion rate" in ev9.blocked_by,
+       ev9.blocked_by)
+
+    print("\n[4e] The harm monitor sees a model losing to the price\n")
+    # The market quotes the truth; the model adds noise. It should lose.
+    con10 = ledger.connect(":memory:", create=True)
+    _, made10 = build(con10, n_regimes=12, per=40, seed=29,
+                      market=lambda r, t: t, model_noise=1.5)
+    for pid, _, outcome in made10:
+        evaluate.record_resolution(
+            con10, pid, "resolved_yes" if outcome else "resolved_no", "m",
+            recorded_at=at(days=40))
+    evaluate.score_all(con10, as_of=at(days=40))
+    evaluate.declare_plan(con10, n_looks=4, declared_by="a", max_regimes=24,
+                          delta_min=0.005)
+    ev10 = evaluate.evaluate(con10, resamples=200)
+    ok("a model worse than the market is flagged by the anytime-valid monitor",
+       ev10.harm and ev10.harm_upper < 0, (ev10.harm_lower, ev10.harm_upper))
+    ok("...and the gate does not fire", not ev10.gate_fires)
+    ok("futility: the 90% upper bound is below Delta_min, so stopping is "
+       "recommended (R-EVAL-10)", ev10.futile and ev10.futility_bound < 0.005,
+       ev10.futility_bound)
+    print("        " + ev10.summary().replace("\n", "\n        "))
+
     print("\n[4b] A non-canonical timestamp is refused where it is committed\n")
     from spine import ledger as L
     cid5, _ = build(ledger.connect(":memory:", create=True), n_regimes=1, per=1)
@@ -391,7 +560,7 @@ def main() -> int:
                          {"q": "tz", "params": params.commit(con5, at(days=1))},
                          at(days=1))
     kw = dict(proposition_id=1, contract_id=1, p_est_bp=5000, p_lo_bp=4000,
-              p_hi_bp=6000, uncertainty_method="x", min_width_bp=0,
+              p_hi_bp=6000, uncertainty_method="shifted_plus_model_risk",
               p_base_bp=5000, forecast_kind="independent",
               reference_class_version_id=1, inputs_manifest_hash=mh5,
               model_version="ev-1", regime_id="r", source="model")

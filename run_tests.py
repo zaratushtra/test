@@ -21,6 +21,7 @@ SUITES = [
     ("phase 1 — ledger, chain, point-in-time", "tests/test_phase1.py"),
     ("reference classes", "tests/test_refclass.py"),
     ("timestamp receipts and anchors", "tests/test_tsa.py"),
+    ("numerical instruments", "tests/test_stats.py"),
     ("phase 2 — scoring, decision, sequential", "tests/test_phase2.py"),
     ("phase 2 — models and ablations", "tests/test_phase2b.py"),
     ("temporal splits", "tests/test_splits.py"),

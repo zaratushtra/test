@@ -22,7 +22,19 @@
   ],
   "decision.py": [
     "DecisionError('a refusal must carry a reason')",
-    "DecisionError('target size must be positive')"
+    "DecisionError('target size must be positive')",
+    "DecisionError(f'void probability must be in [0, 1], got {void_prob}')"
+  ],
+  "evaluate.py": [
+    "EvaluationError('a plan against the market (the P2 primary) must declare delta_min, the smallest improvement worth having: without it there is no futility rule and the plan can only run to its last look')",
+    "EvaluationError(f'a plan must aim for at least {MIN_REGIMES} completed regimes (K_R), got {max_regimes}: below that no look is valid at all')",
+    "EvaluationError(f'benchmark must be one of {BENCHMARKS}, got {benchmark!r}')",
+    "EvaluationError(f'benchmark must be one of {BENCHMARKS}, got {benchmark!r}')",
+    "EvaluationError(f'benchmark must be one of {BENCHMARKS}, got {benchmark!r}')",
+    "EvaluationError(f'delta_min must be a positive Brier improvement, got {delta_min}')",
+    "EvaluationError(f'no forecast {forecast_hash[:12]}...')",
+    "EvaluationError(f'one-sided alpha must be in (0, 0.5), got {alpha}')",
+    "EvaluationError(f'unknown spending function {spending!r}; choose from {sorted(sequential.SPENDING)}')"
   ],
   "evidence.py": [
     "EvidenceError('n_eff must be positive')",
@@ -40,7 +52,8 @@
   "models.py": [
     "ModelError('hazard rate cannot be negative')",
     "ModelError('residual sd cannot be negative')",
-    "ModelError('singular normal equations; not enough variation to fit')"
+    "ModelError(f'market-conditioned fit failed: {e}')",
+    "ModelError(f'width floor out of range: {floor_bp}')"
   ],
   "refclass.py": [
     "RefClassError('a Beta prior needs alpha > 0 and beta > 0')",
@@ -75,6 +88,10 @@
   ],
   "splits.py": [
     "SplitError(f'train example {ex.key!r} was created after the cutoff')"
+  ],
+  "stats.py": [
+    "StatsError('logistic fit diverging: the outcomes are (quasi-)separable')",
+    "StatsError('singular system: not enough variation to fit')"
   ],
   "venue.py": [
     "Unreachable(f'cannot reach {url}: {e.reason}. This host has no route to the venue; run from a machine with outbound network, or pass saved JSON with --from-dir')",

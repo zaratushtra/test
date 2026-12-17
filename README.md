@@ -3,26 +3,30 @@
 Structural forecasting with auditable pre-registration, evaluated against
 prediction markets.
 
-**Canonical design:** [`SPINE-DESIGN-V2.md`](SPINE-DESIGN-V2.md)
+**Protocol (normative):** [`SPINE-PROTOCOL-V3.md`](SPINE-PROTOCOL-V3.md): every rule has an
+identifier and a status, and §16 says which code enforces it. v2, with the derivations, is in
+[`docs/history/`](docs/history/SPINE-DESIGN-V2.md). Why v3 changed what it changed:
+[`docs/PROTOCOL-REVIEW.md`](docs/PROTOCOL-REVIEW.md).
 **How to run it:** [`docs/RUNNING.md`](docs/RUNNING.md)
 
 ## Status
 
 | Phase | State | Evidence |
 |---|---|---|
-| 0 · Feasibility | **partly resolved** | Jurisdiction declared: UK, **paper-only** posture (design §2.1). Market screen still needs network access from a host outside the build sandbox. PolyBench audit complete (failed — see `PHASE0-FINDINGS.md`). |
-| 1 · Ledger & registry | **passed** | 33/33 `tests/test_phase1.py`, 39/39 `db/test_schema_v2.py` — see `docs/PHASE1-REPORT.md` |
-| 2 · Narrow forecasting | **passed on fixtures** | 67/67 + 43/43 + 54/54 end-to-end. Scoring, decision, models, ablations and the contract registry are built and joined; only *live* market data is blocked on network access. See `docs/PHASE2-REPORT.md` |
-| — · Evidence pipeline | **built, fixtures only** | 68/68 `tests/test_evidence.py` — ingestion, deduplication, effective sources, claims, contradictions, influence budget. See `docs/EVIDENCE-REPORT.md` |
-| — · Shadow execution | **built, fixtures only** | 48/48 `tests/test_shadow.py` — recorded books, queue position, cancellation latency, adverse selection. See `docs/SHADOW-EXECUTION-REPORT.md` |
-| — · Reference classes | **built** | 35/35 `tests/test_refclass.py` — frozen rosters, content-addressed selection rules, hazard forecasts that reconstruct |
+| 0 · Feasibility | **partly resolved** | Jurisdiction declared: UK, **paper-only** posture (protocol §2.1). Market screen still needs network access from a host outside the build sandbox. PolyBench audit complete (failed — see `PHASE0-FINDINGS.md`). |
+| 1 · Ledger & registry | **passed** | `tests/test_phase1.py`, `db/test_schema_v2.py` — see `docs/PHASE1-REPORT.md` |
+| 2 · Narrow forecasting | **passed on fixtures** | `tests/test_phase2.py`, `tests/test_phase2b.py`, `tests/test_e2e.py`. Scoring, decision, models, ablations and the contract registry are built and joined; only *live* market data is blocked on network access. See `docs/PHASE2-REPORT.md` |
+| — · Evidence pipeline | **built, fixtures only** | `tests/test_evidence.py` — ingestion, deduplication, effective sources, claims, contradictions, influence budget. See `docs/EVIDENCE-REPORT.md` |
+| — · Shadow execution | **built, fixtures only** | `tests/test_shadow.py` — recorded books, queue position, cancellation latency, adverse selection. See `docs/SHADOW-EXECUTION-REPORT.md` |
+| — · Reference classes | **built** | `tests/test_refclass.py` — frozen rosters, content-addressed selection rules, hazard forecasts that reconstruct |
 | — · Controls (§5, §8, §11) | **built, fixtures only** | Leases, sizing, splits, conditional probability, the governance record. See `docs/CONTROLS-REPORT.md` |
-| — · Evaluation loop | **built, fixtures only** | 87/87 `tests/test_evaluate.py` — scores, exclusions, settlement divergence, the dependence DAG. See `docs/EVALUATION-REPORT.md` |
-| — · Signal collection | **built, fixtures only** | 42/42 `tests/test_collect.py` — predeclared anchored queries, RSS/Atom, hostile-input guards, provenance |
-| 4 · Container | **built** | 38/38 `tests/test_serve.py` — scheduled collector, clean SIGTERM, restart safety, no secret mechanism. `Dockerfile`, `serve.py` |
-| — · Venue access & cycle | **built, offline-validated** | 38/38 `tests/test_venue.py` — `run_cycle.py` runs the whole cycle in one command. See `docs/RUNNING.md` |
-| 3 · Prospective evaluation | blocked | Needs live data and calendar time: ≥12 regimes of pre-registered forecasts |
-| 4–6 | specification | — |
+| — · Evaluation loop | **built, fixtures only** | `tests/test_evaluate.py` — scores, exclusions, settlement divergence, the dependence DAG. See `docs/EVALUATION-REPORT.md` |
+| — · Signal collection | **built, fixtures only** | `tests/test_collect.py` — predeclared anchored queries, RSS/Atom, hostile-input guards, provenance |
+| 4 · Container | **built** | `tests/test_serve.py` — scheduled collector, clean SIGTERM, restart safety, no secret mechanism. `Dockerfile`, `serve.py` |
+| — · Venue access & cycle | **built, offline-validated** | `tests/test_venue.py` — `run_cycle.py` runs the whole cycle in one command. See `docs/RUNNING.md` |
+| 2b · Instrument correction | **passed** | The seven protocol-v3 DEFECTs on the evaluation path are ENFORCED, and `phase1/gate_calibration.py` measures nominal error rates: 2.25% at 12 regimes (nominal 2.5%), 2.45% with 77.9% power over 52 looks, market slope 1.05 on a calibrated market. `tests/test_stats.py` checks the numerics against published values |
+| 3 · Prospective evaluation | blocked | Needs live data, calendar time, and the operator's plan: ≥12 regimes of pre-registered forecasts |
+| 5 · Readout | specification | — |
 
 **Paper only.** Operations are UK-based, where Polymarket is close-only on both
 frontend and API. Live trading is out of scope; the decision layer is a research
@@ -35,14 +39,15 @@ integrity and plumbing only.
 ## Layout
 
 ```
-SPINE-DESIGN-V2.md        canonical design and roadmap
+SPINE-PROTOCOL-V3.md      the protocol: requirements, statuses, enforcing code
 PHASE0-FINDINGS.md        Phase 0 results, including the PolyBench retraction
-db/schema_v2.sql          20 STRICT tables; the guards live here, not in Python
+db/schema_v2.sql          33 STRICT tables; the guards live here, not in Python
 db/test_schema_v2.py      probe suite — every finding an external review raised
 spine/                    canonicalisation, hash chain, evidence ledger
 phase0/                   market screen, vintage audit, throughput pilot
 phase1/serial_dependence.py   the analysis that invalidated the original gate
 phase1/sequential_peeking.py  what unbudgeted peeking costs, and the fix
+phase1/gate_calibration.py    the gate's error rates and power, v2 against now
 spine/registry.py         screened markets -> contracts; rules-version identity
 spine/evidence.py         signals -> claims -> contract effects; the influence budget
 spine/shadow.py           recorded books, queue fills, markouts, adverse selection
@@ -55,6 +60,9 @@ spine/untrusted.py        text and links from the open internet (§11.3)
 spine/refclass.py         freeze a reference class from its roster; load it back
 spine/timeutil.py         one canonical timestamp; point-in-time comparison depends on it
 spine/evaluate.py         resolutions -> scores -> verdict; settlement divergence
+spine/sequential.py       exact group-sequential boundaries (recursive integration)
+spine/anytime.py          anytime-valid harm monitor (empirical-Bernstein sequence)
+spine/stats.py            t, Gamma, logistic MLE, isotonic regression; stdlib only
 spine/collect.py          query-driven RSS/Atom collection, anchored to propositions
 spine/venue.py            Gamma + CLOB read access; no auth path exists
 run_cycle.py              one operating cycle: screen -> register -> record books
@@ -63,6 +71,7 @@ Dockerfile                stdlib-only image; non-root, read-only, no secrets
 tests/test_phase1.py      Phase 1 validation
 tests/test_phase2.py      Phase 2 validation — scoring, decision
 tests/test_phase2b.py     Phase 2 validation — models, ablations
+tests/test_stats.py       numerics against published values; error rates by simulation
 tests/test_evidence.py    evidence pipeline validation
 tests/test_shadow.py      shadow execution validation
 tests/test_params.py      the registry as a gate: no unregistered constants
@@ -89,20 +98,20 @@ tests/test_e2e.py         end-to-end: screen -> registry -> ledger -> score -> d
 run_tests.py              runs every suite
 docs/                     phase reports, the external review, and its disposition
 docs/DATA-SOURCES.md      free/OSS sources and what each actually requires
-docs/history/             superseded v1 documents
+docs/history/             superseded documents: v1, and the v2 design
 ```
 
 ## Validation
 
 ```bash
-python3 run_tests.py              # 23 suites, 1220 checks
+python3 run_tests.py              # 24 suites, 1372 checks
 python3 run_tests.py --docs       # and check what the documents claim
 python3 tests/trace_refusals.py --verify   # every guard is reached by some test
 python3 tests/interop_jcs.py              # RFC 8785 conformance, against Node's V8
 python3 tests/interop_rfc3161.py          # RFC 3161 receipts, against OpenSSL
 ```
 
-The third reports **205 of 205 raise sites in `spine/` reached** — every refusal in the project
+The third reports **254 of 254 raise sites in `spine/` reached** — every refusal in the project
 is fired by some test, so none of them is a guard whose condition is inverted, or one that crashes
 on the way to raising. Two of them were guards that cannot fire in a working
 environment — the serialiser's own type check, which `canonicalise()` validates ahead of, and the
@@ -134,6 +143,7 @@ python3 tests/test_venue.py       # book parsing, units, the cycle
 python3 tests/test_e2e.py         # the whole pipeline on one dataset
 python3 phase1/serial_dependence.py    # power and serial dependence analysis
 python3 phase1/sequential_peeking.py   # cost of peeking; alpha-spending check
+python3 phase1/gate_calibration.py     # the gate's error rates, v2 against now
 ```
 
 The end-to-end suite is the one that matters most and the one that was missing
@@ -176,10 +186,10 @@ same instant. One canonical format, seventeen schema `CHECK ... GLOB`
 constraints, and a ledger that validates rather than coerces the hash-committed
 field. See `docs/EVALUATION-REPORT.md` §1.
 
-**Two thirds of the tunable numbers are declared, not measured.** `spine/params.py`
+**Three quarters of the tunable numbers are declared, not measured.** `spine/params.py`
 registers every one with its provenance — `measured` (and which simulation
 produced it), `derived` (and from which identity), `external` (with a date,
-because those expire), or `declared`. **23 of 31 are `declared`**: somebody chose
+because those expire), or `declared`. **35 of 45 are `declared`**: somebody chose
 them and nothing in this repository supports them. That is an honest state for a
 project with no record yet, and it is worth being able to read in one go rather
 than inferring from a dozen scattered constants that all look equally like facts.

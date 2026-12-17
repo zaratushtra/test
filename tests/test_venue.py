@@ -12,6 +12,7 @@ Stdlib only.
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import sys
@@ -21,6 +22,12 @@ sys.path.insert(0, ROOT)
 
 from spine import ledger, registry, shadow, venue  # noqa: E402
 from spine.venue import VenueError  # noqa: E402
+
+# Nine days from whenever the test runs. A literal date here was a time bomb:
+# the cycle's zone screen drops markets past their deadline, so the fixture
+# silently stopped selecting anything once the calendar passed it.
+SOON = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=9)).strftime(
+    "%Y-%m-%dT00:00:00Z")
 
 PASS, FAIL = [], []
 
@@ -207,7 +214,7 @@ def main() -> int:
         os.makedirs(saved)
         with open(os.path.join(saved, "markets.json"), "w", encoding="utf-8") as fh:
             json.dump([{"id": "c1", "question": "Will it happen?",
-                        "endDate": "2026-09-28T00:00:00Z", "liquidityNum": 40000,
+                        "endDate": SOON, "liquidityNum": 40000,
                         "description": "Resolves on the named source.",
                         "clobTokenIds": json.dumps(["ct1", "ct2"]),
                         "events": [{"id": "e1", "tags": [{"label": "Policy"}]}]}], fh)

@@ -161,7 +161,7 @@ def main() -> int:
             ledger.register_forecast(
                 db, proposition_id=pid, contract_id=cids[i % 50],
                 p_est_bp=fc.p_est_bp, p_lo_bp=fc.p_lo_bp, p_hi_bp=fc.p_hi_bp,
-                uncertainty_method=fc.uncertainty_method, min_width_bp=0,
+                uncertainty_method=fc.uncertainty_method,
                 p_base_bp=fc.p_est_bp, forecast_kind="independent",
                 reference_class_version_id=rcid, inputs_manifest_hash=mh,
                 model_version="v1", regime_id=f"r{i % 14}",
@@ -195,7 +195,8 @@ def main() -> int:
     _, dt_sl = timed(lambda: evaluate.slices(db))
     budget("slices", dt_sl, 5.0)
 
-    evaluate.declare_plan(db, n_looks=10, declared_by="scale")
+    evaluate.declare_plan(db, n_looks=10, declared_by="scale", max_regimes=28,
+                          benchmark="base")
     ev, dt_e = timed(lambda: evaluate.evaluate(db, resamples=2000))
     budget("evaluate with a 2000-resample bootstrap", dt_e, 20.0)
     ok("...and it produced a verdict", ev.blocked_by is None, ev.blocked_by)

@@ -109,7 +109,7 @@ def add_claim(con, chash, avail, fv, n_eff=2.0, assertion="a"):
 def reg(con, **kw):
     base = dict(
         proposition_id=1, p_est_bp=3000, p_lo_bp=2500, p_hi_bp=3600,
-        uncertainty_method="cluster_bootstrap", min_width_bp=500, p_base_bp=1000,
+        uncertainty_method="beta_posterior_80", p_base_bp=1000,
         forecast_kind="independent", reference_class_version_id=1,
         model_version="mv1", regime_id="r1", created_at="2026-06-02T00:00:00.000Z",
         source="human",

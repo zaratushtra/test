@@ -41,7 +41,10 @@ SCHEMA_PATH = os.path.join(
 #   9  expiring health leases (design section 11.1)
 #  10  indexes on the two foreign keys that queries filter by directly
 #  11  canonical numbers follow ES6/RFC 8785, not Python repr: hashes change
-SCHEMA_VERSION = 11
+#  12  protocol v3: registered width floors, closed interval vocabulary, plans
+#      carry K_R, benchmark, delta_min and protocol version; looks record the
+#      information fraction, t statistic and p-value
+SCHEMA_VERSION = 12
 
 
 class LedgerError(RuntimeError):
@@ -228,6 +231,16 @@ _REQUIRED = (
 _OPTIONAL = ("contract_id", "p_market_bp", "source_detail", "label_available_at")
 
 
+def width_floor(con: sqlite3.Connection, proposition_id: int) -> int | None:
+    """The registered minimum interval width for a proposition's horizon class."""
+    row = con.execute(
+        "SELECT f.min_width_bp FROM horizon_width_floors f "
+        "JOIN propositions p ON p.horizon_class = f.horizon_class "
+        "WHERE p.id = ? ORDER BY f.version DESC LIMIT 1",
+        (proposition_id,)).fetchone()
+    return row[0] if row else None
+
+
 def register_forecast(con: sqlite3.Connection, **fields) -> str:
     """
     Register a forecast: compute its chain hash and insert it.
@@ -239,6 +252,11 @@ def register_forecast(con: sqlite3.Connection, **fields) -> str:
 
     Returns the forecast hash.
     """
+    # The width floor is read from the registry for the proposition's horizon
+    # class (protocol v3 R-PROB-3), not chosen by the caller. A caller may still
+    # pass it, and the schema refuses any value but the registered one.
+    if fields.get("min_width_bp") is None and fields.get("proposition_id") is not None:
+        fields["min_width_bp"] = width_floor(con, fields["proposition_id"])
     missing = [k for k in _REQUIRED if fields.get(k) is None]
     if missing:
         raise LedgerError(f"missing required field(s): {', '.join(missing)}")

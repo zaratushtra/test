@@ -312,7 +312,8 @@ def main() -> int:
         print("  " + ev.summary().replace("\n", "\n  "))
         if ev.blocked_by and "no evaluation plan" in ev.blocked_by:
             print("\n  Declare one before the record grows (docs/RUNNING.md):\n"
-                  "    evaluate.declare_plan(con, n_looks=..., declared_by='you')\n"
+                  "    evaluate.declare_plan(con, n_looks=..., max_regimes=...,\n"
+                  "                          delta_min=..., declared_by='you')\n"
                   "  The number of looks fixed after seeing the data is not a\n"
                   "  budget, and phase1/sequential_peeking.py measured what that\n"
                   "  costs: a weekly fixed-bound check turns a 3% gate into 19%.")

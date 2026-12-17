@@ -125,16 +125,26 @@ def conservative_probability_bp(p_est_bp: int, p_lo_bp: int, p_hi_bp: int,
 
 
 def expected_value_bp(conservative_p_bp: int, acquisition_bp: float,
-                      costs_bp: float, side: str) -> float:
+                      costs_bp: float, side: str, void_prob: float = 0.0) -> float:
     """
     EV per share in basis points of $1, held to settlement.
 
-        EV = settlement_value - acquisition - costs
+        V_YES = (1 - u)*p + u/2        V_NO = (1 - u)*(1 - p) + u/2
+        EV    = V - acquisition - costs
+
+    `void_prob` is u, the probability the contract settles 50/50 (a UMA
+    "Unknown", a void) rather than on the research outcome (protocol v3
+    R-DEC-2). Ignoring it overstates the value of a confident position: at
+    p = 0.90 and u = 0.05 a YES share is worth 0.88, not 0.90, and the 2c is
+    the size of a typical minimum edge.
 
     Costs are additive here and must not double-count the spread, which is
     already inside `acquisition_bp` via the book walk.
     """
-    settlement = conservative_p_bp if side == "YES" else (10000 - conservative_p_bp)
+    if not 0.0 <= void_prob <= 1.0:
+        raise DecisionError(f"void probability must be in [0, 1], got {void_prob}")
+    p = conservative_p_bp if side == "YES" else (10000 - conservative_p_bp)
+    settlement = (1.0 - void_prob) * p + void_prob * 5000.0
     return settlement - acquisition_bp - costs_bp
 
 
@@ -156,9 +166,15 @@ def decide(
     mode: str = PAPER,
     lease_ok: bool = True,
     lease_reason: str = "",
+    void_prob: float = 0.02,
+    void_prob_source: str = "registered prior",
 ) -> Decision:
     """
     Form a trade decision. Abstains by default and explains every refusal.
+
+    `void_prob` is u for this contract's family (R-DEC-2): the settlement
+    history's estimate where there is one, the registered prior where there is
+    not, and `void_prob_source` says which. It is recorded in the notes.
 
     `min_edge_bp` is a floor on EV after costs — an edge smaller than the noise
     in our own price estimate is not an edge. Default 100bp (1c per share).
@@ -242,12 +258,13 @@ def decide(
         )
 
     cons = conservative_probability_bp(p_est_bp, p_lo_bp, p_hi_bp, side)
-    ev = expected_value_bp(cons, fill.expected_price_bp, costs_bp, side)
+    ev = expected_value_bp(cons, fill.expected_price_bp, costs_bp, side, void_prob)
+    # R-DEC-2: the u used is part of the decision, so it travels with it.
+    notes.append(f"void/50-50 probability u={void_prob:.4f} ({void_prob_source})")
 
     if ev < min_edge_bp:
         point_ev = expected_value_bp(
-            p_est_bp if side == "YES" else p_est_bp,
-            fill.expected_price_bp, costs_bp, side,
+            p_est_bp, fill.expected_price_bp, costs_bp, side, void_prob,
         )
         if point_ev >= min_edge_bp:
             notes.append(

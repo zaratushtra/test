@@ -30,11 +30,12 @@ measures the mixture, not the method.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import statistics
 from dataclasses import dataclass, field
 
-from . import sequential, timeutil
+from . import anytime, sequential, timeutil
 from .scoring import (
     MIN_REGIMES,
     Observation,
@@ -42,21 +43,32 @@ from .scoring import (
     brier,
     bss,
     calibration_curve,
+    calibration_slope,
+    corp_decomposition,
     estimate_r_between,
     murphy,
     n_eff_ceiling,
     regime_bootstrap_ci,
+    regime_t_test,
 )
 
 # One timestamp format for the whole project. spine/timeutil.py has the
 # lexicographic-ordering bug that made this non-negotiable.
 _now = timeutil.now
 
-# Two-sided 95% normal quantile: the divisor that turns a 95% interval width
-# back into a standard error.
-Z_95 = 1.959963985
-
 SCORABLE_OUTCOMES = {"resolved_yes", "resolved_no"}
+
+# The protocol a plan is declared under, and governed by to its end (R-GOV-3).
+# tests/test_docs.py checks it against the protocol document's title.
+PROTOCOL_VERSION = "3"
+
+# Protocol v3 R-EVAL-7: above this share excluded, a slice is not evaluable.
+MAX_EXCLUSION_RATE = 0.10
+
+# Protocol v3 R-EVAL-10: futility compares this one-sided upper bound to Delta_min.
+FUTILITY_LEVEL = 0.90
+
+BENCHMARKS = ("market", "base")
 
 # Why a forecast could not be scored. Each is a row in `scores`, not a silence.
 EXCLUSIONS = {
@@ -136,6 +148,14 @@ def score_all(con: sqlite3.Connection, as_of: str | None = None) -> ScoringRun:
         elif label_at is not None and label_at > ts:
             reason = "label_not_available"
 
+        if reason == "label_not_available":
+            # Counted, never written. A row here would be permanent: scores are
+            # keyed by (forecast, resolution revision), so a later pass would
+            # see this forecast as already scored and never score it once its
+            # label landed. Measured before this fix: 19 of 24 forecasts stayed
+            # excluded for good, a sample selected for early-resolving outcomes.
+            excluded[reason] = excluded.get(reason, 0) + 1
+            continue
         if reason:
             excluded[reason] = excluded.get(reason, 0) + 1
             con.execute(
@@ -160,6 +180,7 @@ def observations(
     con: sqlite3.Connection,
     as_of: str | None = None,
     *,
+    benchmark: str = "base",
     forecast_kind: str | None = None,
     model_version: str | None = None,
     event_family: str | None = None,
@@ -167,21 +188,52 @@ def observations(
     """
     Scorable observations from the record, keyed by proposition for pairing.
 
+    `benchmark` chooses what each forecast is compared with: 'market' is the
+    contemporaneous price (protocol v3 R-EVAL-5, the P2 primary estimand),
+    taken from the forecast's own conditioning price or its recorded
+    `forecast_benchmarks` row; 'base' is the reference-class baseline. A
+    forecast with no market price has no 'market' observation, and
+    `benchmark_coverage()` counts those, because a comparison that quietly
+    drops the forecasts it has no price for is choosing its sample.
+
     Filters are offered because comparing across them is the error: a Brier
     average over two model versions measures the mixture. Passing none is
     allowed and is the right thing for an overall calibration plot, which is a
     different question from a skill comparison.
     """
-    sql = """SELECT f.p_est_bp, f.p_base_bp, f.regime_id, f.proposition_id,
+    if benchmark not in BENCHMARKS:
+        raise EvaluationError(f"benchmark must be one of {BENCHMARKS}, got {benchmark!r}")
+    bench_col = ("COALESCE(f.p_market_bp, b.p_market_bp)" if benchmark == "market"
+                 else "f.p_base_bp")
+    sql = f"""SELECT f.p_est_bp, {bench_col}, f.regime_id, f.proposition_id,
                     r.outcome
              FROM forecasts f
              JOIN current_scores s ON s.forecast_id = f.id AND s.scorable = 1
              JOIN current_resolutions r ON r.proposition_id = f.proposition_id
              JOIN propositions pr ON pr.id = f.proposition_id
-             WHERE 1=1"""
+             LEFT JOIN forecast_benchmarks b ON b.forecast_id = f.id
+             WHERE {bench_col} IS NOT NULL"""
     args: list = []
+    sql, args = _filtered(sql, args, as_of, forecast_kind, model_version,
+                          event_family, as_of_col="s.computed_at")
+    sql += " ORDER BY r.recorded_at, f.id"
+
+    out = []
+    for p_est, p_bench, regime, prop_id, outcome in con.execute(sql, args):
+        out.append(Observation(
+            p=p_est / 10000.0,
+            outcome=1 if outcome == "resolved_yes" else 0,
+            p_base=p_bench / 10000.0,
+            regime_id=regime,
+            key=f"prop:{prop_id}"))
+    return out
+
+
+def _filtered(sql, args, as_of, forecast_kind, model_version, event_family,
+              *, as_of_col):
+    args = list(args)
     if as_of:
-        sql += " AND s.computed_at <= ?"
+        sql += f" AND {as_of_col} <= ?"
         args.append(as_of)
     if forecast_kind:
         sql += " AND f.forecast_kind = ?"
@@ -192,17 +244,100 @@ def observations(
     if event_family:
         sql += " AND pr.event_family = ?"
         args.append(event_family)
-    sql += " ORDER BY f.id"
+    return sql, args
 
-    out = []
-    for p_est, p_base, regime, prop_id, outcome in con.execute(sql, args):
-        out.append(Observation(
-            p=p_est / 10000.0,
-            outcome=1 if outcome == "resolved_yes" else 0,
-            p_base=p_base / 10000.0,
-            regime_id=regime,
-            key=f"prop:{prop_id}"))
-    return out
+
+def record_benchmark(
+    con: sqlite3.Connection,
+    forecast_hash: str,
+    p_market_bp: int,
+    observed_at: str,
+    source: str,
+    recorded_at: str | None = None,
+) -> None:
+    """
+    Record the market price an independent forecast is scored against.
+
+    The price must have been observed no later than the forecast (the schema
+    refuses otherwise): the benchmark is the price at the same information
+    cutoff, never a later one that had more to go on.
+    """
+    row = con.execute("SELECT id, forecast_kind FROM forecasts WHERE forecast_hash=?",
+                      (forecast_hash,)).fetchone()
+    if not row:
+        raise EvaluationError(f"no forecast {forecast_hash[:12]}...")
+    if row[1] == "market_conditioned":
+        raise EvaluationError(
+            "a market-conditioned forecast already carries the price it was "
+            "conditioned on; a second benchmark price would be a second answer")
+    con.execute(
+        "INSERT INTO forecast_benchmarks(forecast_id, p_market_bp, observed_at, "
+        "source, recorded_at) VALUES (?,?,?,?,?)",
+        (row[0], p_market_bp, timeutil.canonical(observed_at), source,
+         timeutil.canonical(recorded_at) if recorded_at else _now()))
+    con.commit()
+
+
+def slice_accounting(
+    con: sqlite3.Connection,
+    as_of: str | None = None,
+    *,
+    benchmark: str = "base",
+    forecast_kind: str | None = None,
+    model_version: str | None = None,
+    event_family: str | None = None,
+) -> dict:
+    """
+    What happened to every forecast in a slice, and which regimes are complete.
+
+    A regime is **complete** when none of its forecasts is still unresolved:
+    each one is scored or excluded. Information fraction counts completed
+    regimes (R-EVAL-3). Using a regime before it completes would let its
+    early-resolving forecasts, which are not a random subset, stand for it.
+
+    The exclusion rate is over forecasts that reached an outcome or were
+    excluded, and it counts a missing benchmark price as an exclusion: a
+    forecast that cannot be compared is not part of the comparison, and if
+    that happens often the comparison is of a selected sample (R-EVAL-7).
+    """
+    if benchmark not in BENCHMARKS:
+        raise EvaluationError(f"benchmark must be one of {BENCHMARKS}, got {benchmark!r}")
+    sql = """SELECT f.regime_id, s.scorable, s.exclusion_reason,
+                    COALESCE(f.p_market_bp, b.p_market_bp) AS mkt
+             FROM forecasts f
+             LEFT JOIN current_scores s ON s.forecast_id = f.id
+             JOIN propositions pr ON pr.id = f.proposition_id
+             LEFT JOIN forecast_benchmarks b ON b.forecast_id = f.id
+             WHERE 1=1"""
+    sql, args = _filtered(sql, [], as_of, forecast_kind, model_version,
+                          event_family, as_of_col="f.created_at")
+    # Not yet knowable: the regime is still running. A disputed outcome is an
+    # exclusion (protocol v3 §12.1), not a wait, or one long dispute could hold
+    # a regime open indefinitely.
+    pending_reasons = {EXCLUSIONS["unresolved"], EXCLUSIONS["label_not_available"]}
+    regimes: dict[str, bool] = {}
+    counts = {"scored": 0, "excluded": 0, "pending": 0, "no_benchmark": 0}
+    for regime, scorable, reason, mkt in con.execute(sql, args):
+        regimes.setdefault(regime, True)
+        if scorable is None:            # no score yet: label not yet knowable
+            counts["pending"] += 1
+            regimes[regime] = False
+        elif scorable:
+            if benchmark == "market" and mkt is None:
+                counts["no_benchmark"] += 1
+            else:
+                counts["scored"] += 1
+        elif reason in pending_reasons:
+            counts["pending"] += 1
+            regimes[regime] = False
+        else:
+            counts["excluded"] += 1
+    settled = counts["scored"] + counts["excluded"] + counts["no_benchmark"]
+    counts["exclusion_rate"] = ((counts["excluded"] + counts["no_benchmark"]) / settled
+                                if settled else 0.0)
+    counts["complete_regimes"] = sorted(r for r, c in regimes.items() if c)
+    counts["regimes"] = len(regimes)
+    return counts
 
 
 def record_resolution(
@@ -436,19 +571,26 @@ def declare_plan(
     *,
     n_looks: int,
     declared_by: str,
-    alpha: float = 0.05,
+    max_regimes: int,
+    alpha: float = 0.025,
     spending: str = "obrien_fleming",
+    benchmark: str = "market",
+    delta_min: float | None = None,
     note: str | None = None,
     declared_at: str | None = None,
     **slice_filters,
 ) -> int:
     """
-    Declare how many times a slice may be looked at, before looking.
+    Declare, before looking, how a slice will be tested.
 
-    This is the decision §12 says must be made in advance, made enforceable. The
-    plan is immutable and undeletable by trigger: raising the budget after a
-    disappointing look is the exact failure the budget exists to prevent, and a
-    rule that relies on nobody doing it will fail the way Phase 1 measured.
+    This is the decision §3.6 says must be made in advance, made enforceable.
+    The plan names the number of looks, the planned number of completed
+    regimes `max_regimes` (K_R, which sets the information fraction), the
+    one-sided total `alpha`, the spending function, the `benchmark`, the
+    smallest effect worth having `delta_min` for futility, and the protocol
+    version that governs it. It is immutable and undeletable by trigger:
+    raising the budget after a disappointing look is the exact failure the
+    budget exists to prevent.
     """
     if n_looks < 1:
         raise EvaluationError("a plan needs at least one look")
@@ -456,7 +598,26 @@ def declare_plan(
         raise EvaluationError(
             "a plan must name who declared it; an anonymous plan is a plan "
             "nobody is accountable for")
-    sequential.schedule(n_looks, alpha, spending)   # validates spending/alpha
+    if max_regimes < MIN_REGIMES:
+        raise EvaluationError(
+            f"a plan must aim for at least {MIN_REGIMES} completed regimes "
+            f"(K_R), got {max_regimes}: below that no look is valid at all")
+    if benchmark not in BENCHMARKS:
+        raise EvaluationError(f"benchmark must be one of {BENCHMARKS}, got {benchmark!r}")
+    if not 0.0 < alpha < 0.5:
+        raise EvaluationError(f"one-sided alpha must be in (0, 0.5), got {alpha}")
+    if spending not in sequential.SPENDING:
+        raise EvaluationError(
+            f"unknown spending function {spending!r}; choose from "
+            f"{sorted(sequential.SPENDING)}")
+    if delta_min is not None and not (math.isfinite(delta_min) and delta_min > 0):
+        raise EvaluationError(
+            f"delta_min must be a positive Brier improvement, got {delta_min}")
+    if benchmark == "market" and delta_min is None:
+        raise EvaluationError(
+            "a plan against the market (the P2 primary) must declare delta_min, "
+            "the smallest improvement worth having: without it there is no "
+            "futility rule and the plan can only run to its last look")
     key = slice_key(**slice_filters)
     if con.execute("SELECT 1 FROM evaluation_plans WHERE slice_key=?",
                    (key,)).fetchone():
@@ -465,26 +626,32 @@ def declare_plan(
             "to test something else, declare a plan for a different slice")
     cur = con.execute(
         """INSERT INTO evaluation_plans
-           (slice_key, n_looks, alpha, spending, declared_at, declared_by, note)
-           VALUES (?,?,?,?,?,?,?)""",
-        (key, n_looks, alpha, spending,
+           (slice_key, n_looks, alpha, spending, max_regimes, benchmark,
+            delta_min, protocol_version, declared_at, declared_by, note)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (key, n_looks, alpha, spending, max_regimes, benchmark, delta_min,
+         PROTOCOL_VERSION,
          timeutil.canonical(declared_at) if declared_at else _now(),
          declared_by, note))
     con.commit()
     return cur.lastrowid
 
 
+_PLAN_COLS = ["id", "slice_key", "n_looks", "alpha", "spending", "max_regimes",
+              "benchmark", "delta_min", "protocol_version", "declared_at",
+              "declared_by", "note"]
+
+
 def plan_for(con: sqlite3.Connection, **slice_filters) -> dict | None:
     """The plan governing a slice, or None. Falls back to the whole-record plan."""
     for key in (slice_key(**slice_filters), ALL_SLICES):
         row = con.execute(
-            "SELECT id, slice_key, n_looks, alpha, spending, declared_at, "
+            "SELECT id, slice_key, n_looks, alpha, spending, max_regimes, "
+            "       benchmark, delta_min, protocol_version, declared_at, "
             "       declared_by, note FROM evaluation_plans WHERE slice_key=?",
             (key,)).fetchone()
         if row:
-            cols = ["id", "slice_key", "n_looks", "alpha", "spending",
-                    "declared_at", "declared_by", "note"]
-            return dict(zip(cols, row))
+            return dict(zip(_PLAN_COLS, row))
     return None
 
 
@@ -497,7 +664,8 @@ def looks_taken(con: sqlite3.Connection, plan_id: int) -> int:
 def look_history(con: sqlite3.Connection, plan_id: int) -> list[dict]:
     cur = con.execute(
         "SELECT look_index, looked_at, n_observations, n_regimes, point, "
-        "       std_error, z_threshold, fired FROM evaluation_looks "
+        "       std_error, z_threshold, information_fraction, t_statistic, df, "
+        "       p_value, fired, futile FROM evaluation_looks "
         "WHERE plan_id=? ORDER BY look_index", (plan_id,))
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -514,7 +682,7 @@ class Evaluation:
     r_between: float | None
     n_eff_ceiling: float | None
     ci_point: float | None = None
-    ci_lower: float | None = None
+    ci_lower: float | None = None      # two-sided 95% t interval, for reporting
     ci_upper: float | None = None
     gate_fires: bool = False
     blocked_by: str | None = None
@@ -524,27 +692,73 @@ class Evaluation:
     z_threshold: float | None = None
     critical_lower_bound: float | None = None
     recorded: bool = False
+    # Protocol v3 additions.
+    benchmark: str | None = None
+    completed_regimes: int | None = None
+    information_fraction: float | None = None
+    t_statistic: float | None = None
+    df: int | None = None
+    p_value: float | None = None
+    p_nominal: float | None = None
+    futile: bool = False
+    futility_bound: float | None = None
+    exclusion_rate: float | None = None
+    bootstrap_lower: float | None = None   # sensitivity only (R-EVAL-2)
+    bootstrap_upper: float | None = None
+    corp: dict | None = None
+    calibration: dict | None = None
+    harm_lower: float | None = None        # anytime-valid, all scored forecasts
+    harm_upper: float | None = None
+    harm: bool = False
 
     def summary(self) -> str:
         if not self.n:
             return "no scorable observations yet"
-        lines = [f"n={self.n} across {self.n_regimes} regime(s)",
+        lines = [f"n={self.n} across {self.n_regimes} regime(s)"
+                 + (f", {self.completed_regimes} complete" if
+                    self.completed_regimes is not None else "")
+                 + (f"; benchmark: {self.benchmark}" if self.benchmark else ""),
                  f"Brier {self.brier:.4f}  BSS {self.bss:+.4f}",
                  f"reliability {self.reliability:.5f}  "
-                 f"resolution {self.resolution:.5f}"]
+                 f"resolution {self.resolution:.5f}  (ten fixed bins)"]
+        if self.corp:
+            lines.append(f"CORP  MCB {self.corp['mcb']:.5f}  DSC {self.corp['dsc']:.5f}"
+                         f"  UNC {self.corp['unc']:.5f}")
+        if self.calibration:
+            c = self.calibration
+            lines.append(f"calibration intercept {c['intercept']:+.3f} "
+                         f"(se {c['intercept_se']:.3f})  slope {c['slope']:.3f} "
+                         f"(se {c['slope_se']:.3f})")
         if self.r_between is not None:
             lines.append(f"r_between {self.r_between:.4f} "
                          f"(n_eff ceiling {self.n_eff_ceiling:.0f})")
+        if self.exclusion_rate is not None:
+            lines.append(f"exclusion rate {self.exclusion_rate:.1%}")
+        if self.harm_lower is not None:
+            lines.append(f"harm monitor (anytime-valid): [{self.harm_lower:+.4f}, "
+                         f"{self.harm_upper:+.4f}]"
+                         + ("  HARM: the model is losing to the benchmark"
+                            if self.harm else ""))
         if self.blocked_by:
             lines.append(f"gate: NOT EVALUABLE — {self.blocked_by}")
         else:
             lines.append(
                 f"gate: {'FIRES' if self.gate_fires else 'does not fire'} at look "
-                f"{self.look_index}/{self.n_looks} — point {self.ci_point:+.4f} "
-                f"vs {self.critical_lower_bound:+.4f} required "
-                f"(z={self.z_threshold:.2f}; 95% CI "
-                f"[{self.ci_lower:+.4f}, {self.ci_upper:+.4f}])"
+                f"{self.look_index}/{self.n_looks} (information "
+                f"{self.information_fraction:.2f}) — point {self.ci_point:+.4f}, "
+                f"t({self.df}) = {self.t_statistic:.2f}, p = {self.p_value:.4g} "
+                f"vs {self.p_nominal:.4g} required "
+                f"(boundary z={self.z_threshold:.2f}; point needed "
+                f"{self.critical_lower_bound:+.4f}; 95% CI "
+                f"[{self.ci_lower:+.4f}, {self.ci_upper:+.4f}]; bootstrap "
+                f"sensitivity [{self.bootstrap_lower:+.4f}, "
+                f"{self.bootstrap_upper:+.4f}])"
                 + ("" if self.recorded else "  [DRY RUN — not recorded]"))
+            if self.futility_bound is not None:
+                lines.append(
+                    f"futility: 90% upper bound {self.futility_bound:+.4f}"
+                    + (" < Delta_min — stopping recommended (non-binding)"
+                       if self.futile else ""))
         return "\n".join(lines)
 
 
@@ -555,38 +769,61 @@ def evaluate(
     resamples: int = 2000,
     record_look: bool = False,
     looked_at: str | None = None,
+    harm_alpha: float = 0.05,
     **filters,
 ) -> Evaluation:
     """
-    The readout for one slice, under a declared sequential schedule.
+    The readout for one slice, under its declared plan (protocol v3 §3.6).
 
-    **The gate is not a fixed 95% bound.** It was, and that was wrong: running
-    this on any schedule makes every run a look, and `phase1/sequential_peeking.py`
-    measured a weekly fixed-bound check inflating a ~3% gate to 19.3% over a
-    year. The threshold now comes from the slice's alpha-spending schedule.
+    The gate statistic is a one-sided t test on k − 1 degrees of freedom over
+    the means of the k **completed** regimes (R-EVAL-2), against the plan's
+    benchmark, by default the contemporaneous market price (R-EVAL-5). The
+    threshold is the Lan–DeMets boundary at information fraction k / K_R,
+    computed exactly from the boundaries recorded at earlier looks (R-EVAL-3),
+    and applied on the p-value scale: the look fires when the t p-value is at
+    most 1 − Φ(b_k).
 
-    Three conditions block the gate rather than caveating it, each reported by
-    name: no declared plan, fewer than twelve regimes, and stale scores left by
-    an unprocessed resolution revision. Below twelve regimes Phase 1 measured a
-    43.5% false positive rate, and a number produced there is worse than none,
-    because a number gets quoted and a refusal does not.
+    Conditions that block the gate rather than caveating it, each reported by
+    name: no declared plan; stale scores left by an unprocessed resolution
+    revision; an exclusion rate above 10%; fewer than twelve completed regimes;
+    no new completed regime since the last look; an exhausted schedule.
+
+    Reported beside the gate, never deciding it: the regime bootstrap
+    (sensitivity), the ten-bin Murphy terms and the CORP decomposition, the
+    calibration slope, `r_between`, non-binding futility against Δ_min, and an
+    anytime-valid harm monitor over every scored forecast (spine/anytime.py),
+    which may be read at any time without spending the plan's alpha.
 
     `record_look=False` by default, so inspecting the record costs nothing. A
     look only counts — and only spends alpha — when it is written down, which is
     also the only way it can be audited later.
     """
-    obs = observations(con, as_of, **filters)
+    plan = plan_for(con, **filters)
+    bench = plan["benchmark"] if plan else "base"
+    obs = observations(con, as_of, benchmark=bench, **filters)
     if not obs:
-        return Evaluation(0, 0, None, None, None, None, None, None,
+        return Evaluation(0, 0, None, None, None, None, None, None, benchmark=bench,
                           blocked_by="no scorable observations")
 
     m = murphy(obs)
     n_regimes = len({o.regime_id for o in obs})
     r_b = estimate_r_between(obs) if n_regimes >= 2 else None
-    base = dict(n=len(obs), n_regimes=n_regimes, brier=brier(obs), bss=bss(obs),
+    acct = slice_accounting(con, as_of, benchmark=bench, **filters)
+    complete = set(acct["complete_regimes"])
+    try:
+        b_ss = bss(obs)
+    except ScoringError:
+        b_ss = None
+    harm_cs = anytime.confidence_sequence([o.diff() for o in obs], harm_alpha)
+    base = dict(n=len(obs), n_regimes=n_regimes, brier=brier(obs), bss=b_ss,
                 reliability=m["reliability"], resolution=m["resolution"],
                 r_between=r_b,
-                n_eff_ceiling=n_eff_ceiling(r_b) if r_b is not None else None)
+                n_eff_ceiling=n_eff_ceiling(r_b) if r_b is not None else None,
+                benchmark=bench, completed_regimes=len(complete),
+                exclusion_rate=acct["exclusion_rate"],
+                corp=corp_decomposition(obs), calibration=calibration_slope(obs),
+                harm_lower=harm_cs.lower, harm_upper=harm_cs.upper,
+                harm=harm_cs.harm)
 
     stale = stale_scores(con)
     if stale:
@@ -594,12 +831,17 @@ def evaluate(
             f"{len(stale)} forecast(s) scored against a superseded resolution "
             "revision; run score_all() before evaluating"))
 
-    plan = plan_for(con, **filters)
     if plan is None:
         return Evaluation(**base, blocked_by=(
             f"no evaluation plan declared for slice "
             f"{slice_key(**filters)!r}. The number of looks must be fixed before "
             "the record accumulates (declare_plan)"))
+
+    if acct["exclusion_rate"] > MAX_EXCLUSION_RATE:
+        return Evaluation(**base, n_looks=plan["n_looks"], blocked_by=(
+            f"exclusion rate {acct['exclusion_rate']:.1%} exceeds "
+            f"{MAX_EXCLUSION_RATE:.0%}: at that scale exclusion is selection, and "
+            "the slice is not evaluable (R-EVAL-7)"))
 
     taken = looks_taken(con, plan["id"])
     index = taken + 1
@@ -609,47 +851,66 @@ def evaluate(
                               f"the schedule is exhausted: {taken} of "
                               f"{plan['n_looks']} looks already taken"))
 
+    gate_obs = [o for o in obs if o.regime_id in complete]
     try:
-        # Deliberately a FIXED 95% interval, not the plan's alpha. The two are
-        # different quantities that a shared parameter would silently conflate:
-        # the plan's alpha is the total testing budget the schedule spends to
-        # set a z threshold, while this interval is only a way to estimate the
-        # sampling spread. Passing the plan's alpha here narrows the interval,
-        # and dividing that narrower width by 1.96 understates the standard
-        # error -- by 33% at alpha=0.20 -- which makes the gate EASIER to fire.
-        # The error only appears for a plan that declares a non-default alpha,
-        # so it would have sat unnoticed in exactly the case someone customised.
-        ci = regime_bootstrap_ci(obs, resamples=resamples, alpha=0.05)
+        test = regime_t_test(gate_obs)
     except ScoringError as e:
         return Evaluation(**base, n_looks=plan["n_looks"],
-                          blocked_by=str(e).split(".")[0])
+                          blocked_by="completed regimes: " + str(e).split(".")[0])
 
-    look = sequential.schedule(plan["n_looks"], plan["alpha"],
-                               plan["spending"])[index - 1]
-    std_error = (ci.upper - ci.lower) / (2 * Z_95)
-    fires = sequential.gate_fires(ci.point, std_error, look)
-    # Reported because "did not fire" is far more useful with the distance:
-    # +0.19 against +0.28 required says how far off the record is, where a bare
-    # refusal says only that it is not there yet.
-    required = sequential.critical_lower_bound(look, std_error)
+    history = look_history(con, plan["id"])
+    previous = [(h["information_fraction"], h["z_threshold"]) for h in history]
+    frac = min(1.0, test.n_regimes / plan["max_regimes"])
+    if index == plan["n_looks"]:
+        frac = 1.0          # the final look spends whatever budget remains
+    if previous and frac <= previous[-1][0]:
+        return Evaluation(**base, n_looks=plan["n_looks"], look_index=taken,
+                          blocked_by=(
+                              "no information since the last look: "
+                              f"{test.n_regimes} completed regimes gives fraction "
+                              f"{frac:.3f}, not beyond {previous[-1][0]:.3f}. A "
+                              "look must wait for a newly completed regime"))
+    z_b = sequential.boundary(previous, frac, plan["alpha"], plan["spending"])
+    p_nom = sequential.nominal_p(z_b)
+    fires = test.p_one_sided <= p_nom
+    required = test.required_point(p_nom)
+
+    fut_bound = futile = None
+    if plan["delta_min"] is not None:
+        fut_bound = test.upper_bound(FUTILITY_LEVEL)
+        futile = fut_bound < plan["delta_min"]
+
+    try:
+        boot = regime_bootstrap_ci(gate_obs, resamples=resamples, alpha=0.05)
+        b_lo, b_hi = boot.lower, boot.upper
+    except ScoringError:
+        b_lo = b_hi = None
 
     if record_look:
         con.execute(
             """INSERT INTO evaluation_looks
                (plan_id, look_index, looked_at, n_observations, n_regimes,
-                point, std_error, z_threshold, fired)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+                point, std_error, z_threshold, information_fraction,
+                t_statistic, df, p_value, fired, futile)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (plan["id"], index,
              timeutil.canonical(looked_at) if looked_at else _now(),
-             len(obs), n_regimes, ci.point, std_error, look.z_threshold,
-             1 if fires else 0))
+             len(gate_obs), test.n_regimes, test.point, test.std_error,
+             z_b if z_b != float("inf") else 1e9, frac,
+             test.t if abs(test.t) != float("inf") else
+             (1e9 if test.t > 0 else -1e9),
+             test.df, test.p_one_sided, 1 if fires else 0, 1 if futile else 0))
         con.commit()
 
-    return Evaluation(**base, ci_point=ci.point, ci_lower=ci.lower,
-                      ci_upper=ci.upper, gate_fires=fires,
+    return Evaluation(**base, ci_point=test.point, ci_lower=test.lower95,
+                      ci_upper=test.upper95, gate_fires=fires,
                       look_index=index, n_looks=plan["n_looks"],
-                      z_threshold=look.z_threshold,
-                      critical_lower_bound=required, recorded=record_look)
+                      z_threshold=z_b, critical_lower_bound=required,
+                      recorded=record_look, information_fraction=frac,
+                      t_statistic=test.t, df=test.df, p_value=test.p_one_sided,
+                      p_nominal=p_nom, futile=bool(futile),
+                      futility_bound=fut_bound,
+                      bootstrap_lower=b_lo, bootstrap_upper=b_hi)
 
 
 def calibration(con: sqlite3.Connection, bins: int = 10, **filters) -> list[dict]:

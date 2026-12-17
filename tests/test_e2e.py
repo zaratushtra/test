@@ -334,7 +334,7 @@ def main() -> int:
                 con, proposition_id=p_id, contract_id=cid,
                 p_est_bp=fc.p_est_bp, p_lo_bp=fc.p_lo_bp, p_hi_bp=fc.p_hi_bp,
                 uncertainty_method=fc.uncertainty_method,
-                min_width_bp=300, p_base_bp=base.p_est_bp,
+                p_base_bp=base.p_est_bp,
                 forecast_kind="independent",
                 reference_class_version_id=rcid, inputs_manifest_hash=mh,
                 model_version="e2e-1", regime_id=f"regime{g}",
@@ -343,12 +343,15 @@ def main() -> int:
 
     ok(f"{n_regimes * per_regime} forecasts registered through the ledger",
        len(registered) == n_regimes * per_regime)
-    ok("every forecast interval satisfies its declared minimum width",
-       all(f.p_hi_bp - f.p_lo_bp >= 300 for _, _, _, _, f, _ in registered))
+    floor = ledger.width_floor(con, registered[0][2])
+    ok("every forecast interval satisfies its horizon class's registered floor",
+       floor is not None and
+       all(f.p_hi_bp - f.p_lo_bp >= floor for _, _, _, _, f, _ in registered),
+       floor)
     ok("a forecast whose interval is narrower than its minimum is refused",
        raises(lambda: ledger.register_forecast(
            con, proposition_id=pid, contract_id=cid, p_est_bp=5000, p_lo_bp=4990,
-           p_hi_bp=5010, uncertainty_method="x", min_width_bp=300, p_base_bp=5000,
+           p_hi_bp=5010, uncertainty_method="shifted_plus_model_risk", p_base_bp=5000,
            forecast_kind="independent", reference_class_version_id=rcid,
            inputs_manifest_hash=registered[0][3] and ledger.put_manifest(
                con, "forecast_inputs",
@@ -359,7 +362,7 @@ def main() -> int:
     ok("an independent forecast carrying a market price is refused",
        raises(lambda: ledger.register_forecast(
            con, proposition_id=pid, contract_id=cid, p_est_bp=5000, p_lo_bp=4000,
-           p_hi_bp=6000, uncertainty_method="x", min_width_bp=0, p_base_bp=5000,
+           p_hi_bp=6000, uncertainty_method="shifted_plus_model_risk", p_base_bp=5000,
            p_market_bp=5100, forecast_kind="independent",
            reference_class_version_id=rcid,
            inputs_manifest_hash=ledger.put_manifest(
@@ -454,7 +457,11 @@ def main() -> int:
        unplanned.blocked_by and "no evaluation plan" in unplanned.blocked_by,
        unplanned.blocked_by)
 
-    evaluate.declare_plan(con, n_looks=10, declared_by="e2e",
+    # Twelve regimes complete out of a planned 36: information 1/3. This
+    # fixture records no market prices, so the plan is exploratory, against
+    # the reference-class baseline.
+    evaluate.declare_plan(con, n_looks=10, declared_by="e2e", max_regimes=36,
+                          benchmark="base",
                           declared_at=iso(NOW + timedelta(days=60)))
     ev = evaluate.evaluate(con, resamples=800)
     ok("with a plan the gate evaluates", ev.blocked_by is None, ev.blocked_by)
@@ -462,15 +469,17 @@ def main() -> int:
        len(evaluate.slices(con)) == 1, evaluate.slices(con))
 
     # The point of the whole sequential apparatus, on one record: a plain 95%
-    # bound fires, and the first of ten budgeted looks does not.
+    # bound fires, and a budgeted look at a third of the information does not.
     ok("the fixed 95% bound would have fired here", ci.fires, ci.lower)
-    ok("...and the first budgeted look does not, at z=%.2f" % ev.z_threshold,
+    ok("...and the budgeted look at information 1/3 does not, at z=%.2f"
+       % ev.z_threshold,
        not ev.gate_fires, ev.summary())
     ok("an unrecorded look spends nothing",
        evaluate.looks_taken(con, evaluate.plan_for(con)["id"]) == 0)
     print("        " + ev.summary().replace("\n", "\n        "))
     print(f"        fixed 95% lower bound {ci.lower:+.4f} > 0 would have fired; "
-          f"look 1/10 demands z={ev.z_threshold:.2f}")
+          f"look 1/10 at information {ev.information_fraction:.2f} demands "
+          f"z={ev.z_threshold:.2f}")
 
     # ---------------------------------------------------- decision
     print("\n[8] A decision under the close-only posture\n")

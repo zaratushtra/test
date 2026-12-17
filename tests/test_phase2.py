@@ -217,7 +217,21 @@ def main() -> int:
     # 61c executable, 1c costs -> -2c, abstain.
     d = decision.decide(**common)
     ok("the §10.2 worked example abstains", not d.permitted)
-    ok("...at -200bp as documented", d.ev_per_share_bp == -200.0, d.ev_per_share_bp)
+    # With u = 0 this is v2's -200bp exactly. With the 2% registered void prior
+    # (R-DEC-2) a 60% YES share is worth 0.98*0.60 + 0.01 = 0.598, so -220bp.
+    d0 = decision.decide(**common, void_prob=0.0)
+    ok("...at -200bp as documented when void mass is zero", d0.ev_per_share_bp == -200.0,
+       d0.ev_per_share_bp)
+    ok("...and -220bp with the registered 2% void prior, which travels in the notes",
+       abs(d.ev_per_share_bp - (-220.0)) < 1e-9
+       and any("u=0.0200" in n for n in d.notes), (d.ev_per_share_bp, d.notes))
+    ok("void mass pulls a confident share's value toward 50c: V = (1-u)p + u/2",
+       abs(decision.expected_value_bp(9000, 0, 0, "YES", 0.05) - 8800.0) < 1e-9)
+    ok("...symmetrically for NO",
+       abs(decision.expected_value_bp(1000, 0, 0, "NO", 0.05) - 8800.0) < 1e-9)
+    ok("a void probability outside [0, 1] is refused",
+       raises(lambda: decision.expected_value_bp(5000, 0, 0, "YES", 1.5),
+              decision.DecisionError))
     ok("...and notes that the point estimate alone would have traded",
        any("point estimate" in n for n in d.notes), d.notes)
     print(f"        {d.abstain_reason}")
@@ -264,7 +278,7 @@ def main() -> int:
                         ("book", [])]))
 
     good = decision.decide(**{**common, "p_lo_bp": 7500, "p_est_bp": 7800,
-                              "p_hi_bp": 8100})
+                              "p_hi_bp": 8100, "void_prob": 0.0})
     ok("a genuine edge is permitted", good.permitted)
     ok("...and records the executable price, not the midpoint",
        good.expected_acquisition_bp == 6100.0)
@@ -277,7 +291,7 @@ def main() -> int:
     print("\n[9] NO-side uses the opposite interval end\n")
     no_side = dict(common, side="NO", p_est_bp=3600, p_lo_bp=3200, p_hi_bp=4000,
                    book=[BookLevel(5000, 500.0)])
-    d_no = decision.decide(**no_side)
+    d_no = decision.decide(**no_side, void_prob=0.0)
     ok("NO uses the HIGH end as conservative",
        decision.conservative_probability_bp(3600, 3200, 4000, "NO") == 4000)
     ok("NO settlement value is 1 - p", d_no.ev_per_share_bp == (10000 - 4000) - 5000 - 100)

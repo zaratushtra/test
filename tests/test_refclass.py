@@ -203,7 +203,7 @@ def main() -> int:
     fh = ledger.register_forecast(
         con, proposition_id=pid, contract_id=contract, p_est_bp=fc.p_est_bp,
         p_lo_bp=fc.p_lo_bp, p_hi_bp=fc.p_hi_bp,
-        uncertainty_method=fc.uncertainty_method, min_width_bp=0,
+        uncertainty_method=fc.uncertainty_method,
         p_base_bp=fc.p_est_bp, forecast_kind="independent",
         reference_class_version_id=cid, inputs_manifest_hash=mh,
         model_version="rc-1", regime_id="r1", created_at=at(hours=2),

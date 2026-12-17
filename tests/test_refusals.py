@@ -31,7 +31,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 from spine import (ablation, canonical, chain, collect, conditional,  # noqa: E402
-                   decision, evidence, ledger, models, refclass, registry,
+                   decision, evaluate, evidence, ledger, models, refclass, registry,
                    scoring, sequential, shadow, sizing, splits, timeutil, venue)
 from spine.scoring import Observation  # noqa: E402
 
@@ -153,6 +153,53 @@ def main() -> int:
             lambda: models.market_conditioned_forecast(
                 0.5, 0.0, 1.0, residual_sd_logodds=-1.0),
             models.ModelError, "negative")
+
+    # Protocol v3 additions: each new guard is owned here.
+    refuses("a width floor outside the basis-point range is refused",
+            lambda: models.widen_to_floor(
+                models.Forecast(5000, 4900, 5100, "beta_posterior_80", "baseline",
+                                {}), 10000), models.ModelError, "out of range")
+    refuses("a separable market fit is refused with the reason",
+            lambda: models.fit_market_conditioned([0.2, 0.3, 0.7, 0.8], [0, 0, 1, 1],
+                                                  ridge=0.0),
+            models.ModelError, "market-conditioned fit failed")
+    refuses("a void probability outside [0, 1] is refused",
+            lambda: decision.expected_value_bp(5000, 0, 0, "YES", -0.1),
+            decision.DecisionError, "void probability")
+    econ = ledger.connect(":memory:", create=True)
+    refuses("an unknown benchmark is refused when reading observations",
+            lambda: evaluate.observations(econ, benchmark="vibes"),
+            evaluate.EvaluationError, "benchmark")
+    refuses("...and when accounting for a slice",
+            lambda: evaluate.slice_accounting(econ, benchmark="vibes"),
+            evaluate.EvaluationError, "benchmark")
+    refuses("a benchmark for a forecast that does not exist is refused",
+            lambda: evaluate.record_benchmark(econ, "0" * 64, 5000, T, "x"),
+            evaluate.EvaluationError, "no forecast")
+    refuses("a plan with an alpha of 0.5 or more is refused",
+            lambda: evaluate.declare_plan(econ, n_looks=1, declared_by="a",
+                                          max_regimes=12, alpha=0.6),
+            evaluate.EvaluationError, "alpha")
+    refuses("a plan aimed at fewer than twelve regimes is refused",
+            lambda: evaluate.declare_plan(econ, n_looks=1, declared_by="a",
+                                          max_regimes=11),
+            evaluate.EvaluationError, "12")
+    refuses("a plan with an unknown benchmark is refused",
+            lambda: evaluate.declare_plan(econ, n_looks=1, declared_by="a",
+                                          max_regimes=12, benchmark="vibes"),
+            evaluate.EvaluationError, "benchmark")
+    refuses("a market plan without delta_min is refused",
+            lambda: evaluate.declare_plan(econ, n_looks=1, declared_by="a",
+                                          max_regimes=12),
+            evaluate.EvaluationError, "delta_min")
+    refuses("a non-positive delta_min is refused",
+            lambda: evaluate.declare_plan(econ, n_looks=1, declared_by="a",
+                                          max_regimes=12, delta_min=-0.01),
+            evaluate.EvaluationError, "delta_min")
+    refuses("a plan with an unknown spending function is refused",
+            lambda: evaluate.declare_plan(econ, n_looks=1, declared_by="a",
+                                          max_regimes=12, spending="vibes"),
+            evaluate.EvaluationError, "spending")
 
     refuses("an inverted rho range is refused",
             lambda: conditional.coordination_penalty(0.5, 3, rho_centre=0.7,

@@ -55,7 +55,7 @@ def main() -> int:
     print("=" * 76)
 
     readme = read("README.md")
-    design = read("SPINE-DESIGN-V2.md")
+    design = read("SPINE-PROTOCOL-V3.md")
     running = read("docs/RUNNING.md")
     schema = read("db/schema_v2.sql")
 
@@ -89,7 +89,7 @@ def main() -> int:
     # suite additions running, because it was not on the hand-written list --
     # which is the failure this check exists to catch, reproduced by the check
     # itself.
-    documents = [("README.md", readme), ("SPINE-DESIGN-V2.md", design),
+    documents = [("README.md", readme), ("SPINE-PROTOCOL-V3.md", design),
                  ("docs/RUNNING.md", running)]
     seen = {n for n, _ in documents}
     for path in sorted(pathlib.Path(ROOT, "docs").rglob("*.md")):
@@ -212,8 +212,8 @@ def main() -> int:
     print("\n[7] Figures the documents quote as measured\n")
     # These are load-bearing: every one is cited as a reason for a design choice.
     for doc, name, figure in (
-        (design, "SPINE-DESIGN-V2.md", "19.3%"),      # peeking inflation
-        (design, "SPINE-DESIGN-V2.md", "31.4"),       # power coefficient
+        (design, "SPINE-PROTOCOL-V3.md", "19.3%"),      # peeking inflation
+        (design, "SPINE-PROTOCOL-V3.md", "31.4"),       # power coefficient
         (readme, "README.md", "0.061"),               # lexical overlap
         (read("docs/EVIDENCE-REPORT.md"), "EVIDENCE-REPORT.md", "0.30"),
         (read("docs/EVALUATION-REPORT.md"), "EVALUATION-REPORT.md", "6.09"),
@@ -227,6 +227,51 @@ def main() -> int:
     ok("MIN_REGIMES is the twelve the documents quote", MIN_REGIMES == 12)
     ok("...and the design says twelve", "12 regimes" in design or
        "≥12" in design or "twelve regimes" in design.lower())
+
+    # ---------------------------------------------------- requirements register
+    print("\n[8] The protocol's requirements register (§16)\n")
+    # The register is the protocol's claim about itself: which rules the code
+    # enforces and where. A row that names a file that does not exist, or calls
+    # itself ENFORCED without naming a test, is the "asserted, not enforced"
+    # failure the register exists to expose -- so the register is checked too.
+    from spine import evaluate as _ev  # noqa: E402
+    title = re.match(r"# SPINE Protocol v(\d+)", design)
+    ok("the protocol title carries a version", title is not None)
+    ok("evaluate.PROTOCOL_VERSION matches the protocol's title",
+       title and title.group(1) == _ev.PROTOCOL_VERSION,
+       (title.group(1) if title else None, _ev.PROTOCOL_VERSION))
+    reg = design.split("## 16. Requirements register", 1)
+    ok("the protocol has a requirements register", len(reg) == 2)
+    rows = re.findall(r"^\| (R-[A-Z0-9]+-\d+) \| (.*?) \| ([A-Z]+) \| (.*)\|$",
+                      reg[1] if len(reg) == 2 else "", re.MULTILINE)
+    ok("the register lists requirements", len(rows) > 50, len(rows))
+    ids = [r[0] for r in rows]
+    ok("no requirement is listed twice",
+       len(ids) == len(set(ids)), sorted({i for i in ids if ids.count(i) > 1}))
+    statuses = {"ENFORCED", "PARTIAL", "DEFECT", "SPECIFIED", "POLICY"}
+    ok("every status is one §0.1 defines",
+       all(r[2] in statuses for r in rows),
+       [(r[0], r[2]) for r in rows if r[2] not in statuses])
+    paths = {(r[0], p) for r in rows for p in re.findall(r"`([\w./-]+\.(?:py|sql))`", r[3])}
+    ok("every enforcing or test path in the register exists",
+       all(os.path.exists(os.path.join(ROOT, p)) for _, p in paths),
+       sorted(x for x in paths if not os.path.exists(os.path.join(ROOT, x[1]))))
+    ok("every ENFORCED requirement names a test that shows it",
+       all(re.search(r"`(?:tests|db)/[\w/]*test_\w+\.py`|`tests/interop_\w+\.py`", r[3])
+           for r in rows if r[2] == "ENFORCED"),
+       [r[0] for r in rows if r[2] == "ENFORCED" and not
+        re.search(r"`(?:tests|db)/[\w/]*test_\w+\.py`|`tests/interop_\w+\.py`", r[3])])
+    ok("no requirement is still a DEFECT after Phase 2b",
+       not [r for r in rows if r[2] == "DEFECT"],
+       [r[0] for r in rows if r[2] == "DEFECT"])
+    review = read("docs/PROTOCOL-REVIEW.md")
+    cited = set(re.findall(r"\bR-[A-Z0-9]+-\d+\b", reg[0] + review))
+    for group in re.findall(r"\b(R-[A-Z]+)-(\d+(?:/\d+)+)\b", reg[0] + review):
+        cited |= {f"{group[0]}-{n}" for n in group[1].split("/")}
+    ok("every requirement cited in the protocol or the review is in the register",
+       cited <= set(ids), sorted(cited - set(ids)))
+    print(f"        {len(rows)} requirements; "
+          + ", ".join(f"{st} {sum(r[2] == st for r in rows)}" for st in sorted(statuses)))
 
     print("\n" + "=" * 76)
     print(f"{len(PASS)}/{len(PASS) + len(FAIL)} checks passed")
